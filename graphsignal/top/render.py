@@ -296,7 +296,9 @@ def _gpu_time(state, ui, width):
     scope = f'last {fmt.fmt_window(state.dt)}' if state.dt else 'warming up'
     title = [(' GPU TIME', 'section'), (f' ({scope})', 'label')]
     if not view.available:
-        title.append(('   no GPU activity yet', 'dim'))
+        # Records arrive when work finishes: an empty window is idle or one
+        # long replay still running, so say only what is known.
+        title.append(('   no completed GPU work', 'dim'))
         return [_clip(title, width)]
     parts = [('kernels', view.kernels), ('graphs', view.graphs), ('memcpy', view.memcpy),
              ('memset', view.memset), ('sync', view.sync), ('idle', view.idle)]

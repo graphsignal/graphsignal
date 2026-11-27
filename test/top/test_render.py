@@ -144,7 +144,7 @@ class FrameGeometryTest(unittest.TestCase):
         _, texts = render(make_state(ts=[1]))
         joined = '\n'.join(texts)
         self.assertIn('warming up', joined)
-        self.assertIn('no GPU activity yet', joined)
+        self.assertIn('no completed GPU work', joined)
 
     def test_empty_state(self):
         state = TopState(endpoint='h:1')

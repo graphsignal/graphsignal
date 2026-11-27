@@ -9,7 +9,19 @@ wins. A field with no candidate present renders as `-`.
 Fractions (`kv_cache`, `prefix_hit`) are 0..1 in every engine that exposes
 them as a gauge; vLLM v1 exposes prefix-cache hits as two counters instead,
 listed under `prefix_hit_counters` as (hits, queries).
+
+A counter candidate is either a metric name or a `TaggedCounter`, which
+selects the series of one family whose `tag` has one of `values`.
 """
+
+from typing import NamedTuple, Tuple
+
+
+class TaggedCounter(NamedTuple):
+    name: str
+    tag: str
+    values: Tuple[str, ...]
+
 
 ENGINES = {
     'vllm': {
@@ -32,8 +44,15 @@ ENGINES = {
         'kv_cache': ['sglang:token_usage'],
         'prefix_hit': ['sglang:cache_hit_rate'],
         'prefix_hit_counters': None,
-        'prompt_tokens': ['sglang:prompt_tokens', 'sglang:prompt_tokens_total'],
-        'gen_tokens': ['sglang:generation_tokens', 'sglang:generation_tokens_total'],
+        # `realtime_tokens` advances on every scheduler step; the prompt and
+        # generation counters only when a request finishes, so long requests
+        # read as zero and then a burst. The latter are the fallback for
+        # SGLang releases without `realtime_tokens`.
+        'prompt_tokens': [TaggedCounter('sglang:realtime_tokens', 'mode',
+                                        ('prefill_compute', 'prefill_cache')),
+                          'sglang:prompt_tokens', 'sglang:prompt_tokens_total'],
+        'gen_tokens': [TaggedCounter('sglang:realtime_tokens', 'mode', ('decode',)),
+                       'sglang:generation_tokens', 'sglang:generation_tokens_total'],
         # SGLang also publishes the rate itself; used when the counter is absent.
         'gen_tps_gauge': ['sglang:gen_throughput'],
         'ttft': ['sglang:time_to_first_token_seconds'],

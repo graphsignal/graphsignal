@@ -17,7 +17,7 @@ from dataclasses import dataclass, field
 from typing import Dict, List, Optional, Tuple
 
 from graphsignal.signals.routes import quantiles_from_bins
-from graphsignal.top.engines import ENGINES, detect_engine
+from graphsignal.top.engines import ENGINES, TaggedCounter, detect_engine
 from graphsignal.signals.kernels import KernelName, graph_name, readable_name
 
 NS_PER_S = 1_000_000_000
@@ -57,6 +57,11 @@ GPU_TIME_PROFILES = {
     'memset': ('cuda_memset_nanoseconds',),
     'sync': ('cuda_sync_nanoseconds', 'rocm_sync_nanoseconds'),
 }
+# Per-device GPU timeline from the CUPTI library: busy time (union of kernel
+# and graph intervals) and the idle gaps between them, both accrued as records
+# arrive. Together they are the stretch of timeline those records cover.
+DEVICE_BUSY = 'cuda_device_busy_nanoseconds'
+DEVICE_IDLE_GAPS = 'cuda_device_idle_gap_nanoseconds'
 
 
 def _tag_key(tags):
@@ -102,16 +107,27 @@ class Snapshot:
                 out[key] = value
         return out
 
+    def _counter_records(self, name):
+        """A counter family's records; a `TaggedCounter` keeps only the
+        series whose tag matches."""
+        if isinstance(name, TaggedCounter):
+            return [r for r in self.records(name.name, COUNTER)
+                    if (r.get('tags') or {}).get(name.tag) in name.values]
+        return self.records(name, COUNTER)
+
     def counter_sum(self, name):
-        values = [r['stats'].get('total') for r in self.records(name, COUNTER)]
+        values = [r['stats'].get('total') for r in self._counter_records(name)]
         values = [v for v in values if v is not None]
+        if isinstance(name, TaggedCounter) and self.has(name.name, COUNTER):
+            # The family is there; a series not created yet counts as zero.
+            return sum(values)
         return sum(values) if values else None
 
     def counter_updated(self, name):
         """Newest `updated_ns` among a counter's records: when the source
         last measured it, which for a scraped engine metric is the scrape
         time rather than the poll time."""
-        stamps = [r.get('updated_ns') for r in self.records(name, COUNTER)]
+        stamps = [r.get('updated_ns') for r in self._counter_records(name)]
         stamps = [t for t in stamps if t]
         return max(stamps) if stamps else None
 
@@ -382,7 +398,8 @@ class TopState:
     @staticmethod
     def _first_present(snap, names, mtype):
         for name in names or ():
-            if snap.has(name, mtype):
+            family = name.name if isinstance(name, TaggedCounter) else name
+            if snap.has(family, mtype):
                 return name
         return None
 
@@ -625,11 +642,38 @@ class TopState:
             elapsed = (snap.payload['payload_ns'] - snap.start_ns) / NS_PER_S
         return now, per_process, elapsed
 
+    def _gpu_span_ns(self):
+        """GPU timeline covered by the records that arrived in the window,
+        summed over devices: Δbusy + Δidle gaps. A record is reported only
+        when it finishes, so a window can receive more GPU time than its wall
+        length (a multi-second CUDA graph replay arriving at once); dividing
+        by the timeline those records span keeps every share at the time the
+        work actually ran. None when the device counters are absent (ROCm,
+        older CUPTI libraries) or have no base yet — callers fall back to
+        wall time."""
+        if self.base is None:
+            return None
+        busy_now = self.latest.counter_sum(DEVICE_BUSY)
+        busy_before = self.base.counter_sum(DEVICE_BUSY)
+        if busy_now is None or busy_before is None:
+            return None
+        gaps_now = self.latest.histogram_merged(DEVICE_IDLE_GAPS)
+        gaps_before = self.base.histogram_merged(DEVICE_IDLE_GAPS)
+        gaps = 0
+        if gaps_now and gaps_before and gaps_now[2] is not None and gaps_before[2] is not None:
+            gaps = max(0, gaps_now[2] - gaps_before[2])
+        return max(0, busy_now - busy_before) + gaps
+
     def gpu_time(self, cumulative=False):
         view = GpuTimeView()
         if self.latest is None:
             return view
         devices = max(1, self.device_count())
+        span_ns = None if cumulative else self._gpu_span_ns()
+        if span_ns == 0:
+            # No kernel or graph finished in the window: idle, or one long
+            # replay still running — the records cannot tell which.
+            return view
         busy = {}
         any_profile = False
         for tab, names in GPU_TIME_PROFILES.items():
@@ -644,7 +688,8 @@ class TopState:
             if frames is None or not elapsed:
                 continue
             total_ns = sum(v for v, _ in frames.values())
-            busy[tab] = total_ns / (elapsed * NS_PER_S * devices) * 100.0
+            denominator = span_ns if span_ns is not None else elapsed * NS_PER_S * devices
+            busy[tab] = total_ns / denominator * 100.0
         if not any_profile or not busy:
             return view
         view.available = True
@@ -691,6 +736,8 @@ class TopState:
         if self.latest is None:
             return []
         devices = max(1, self.device_count())
+        # Shares use the same denominator as the GPU-time header.
+        span_ns = None if cumulative else self._gpu_span_ns()
         rows = []
         for group, name in self._profile_names(tab):
             if cumulative:
@@ -705,7 +752,10 @@ class TopState:
             bytes_by_kind = self._bytes_by_kind(tab, group, cumulative)
             for frame, (value, samples) in frames.items():
                 category, label, short, kernel = self._name_for(tab, group, frame)
-                share = (value / (elapsed * NS_PER_S * devices) * 100.0) if elapsed else None
+                if span_ns is not None:
+                    share = (value / span_ns * 100.0) if span_ns else None
+                else:
+                    share = (value / (elapsed * NS_PER_S * devices) * 100.0) if elapsed else None
                 rows.append(FrameRow(
                     key=f'{name}:{frame}', category=category, label=label, short=short,
                     raw=str(frame), value_ns=value, samples=samples, share_pct=share,

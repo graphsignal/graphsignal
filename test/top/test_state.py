@@ -188,6 +188,118 @@ class EngineTest(unittest.TestCase):
     def test_no_engine(self):
         self.assertIsNone(state_after([1, 2], engine=None).engine())
 
+    @staticmethod
+    def _sglang_state(ts, realtime_modes=('decode', 'prefill_compute', 'prefill_cache'),
+                      finished_counters=True):
+        # Per-step tokens grow steadily; the finished-request counters stay
+        # flat, as when every request in flight is long.
+        rates = {'decode': 64, 'prefill_compute': 800, 'prefill_cache': 200}
+        state = TopState(window=5.0)
+        for t in ts:
+            stamp = fx.START_NS + int(t * fx.NS)
+            extra = [fx._metric('sglang:realtime_tokens', 'counter', {'total': rates[mode] * t},
+                                {'model_name': 'm', 'mode': mode}, stamp)
+                     for mode in realtime_modes]
+            if finished_counters:
+                extra += [fx._metric('sglang:prompt_tokens', 'counter', {'total': 4096},
+                                     {'model_name': 'm'}, stamp),
+                          fx._metric('sglang:generation_tokens', 'counter', {'total': 40},
+                                     {'model_name': 'm'}, stamp)]
+            state.update(fx.build_payload(t, engine='sglang', extra_metrics=extra))
+        return state
+
+    def test_sglang_realtime_tokens(self):
+        state = self._sglang_state(range(10, 16))
+        engine = state.engine()
+        self.assertAlmostEqual(engine.gen_tokens_per_s, 64.0)
+        self.assertAlmostEqual(engine.prompt_tokens_per_s, 1000.0)
+        self.assertAlmostEqual(engine.gen_history[-1], 64.0)
+        self.assertAlmostEqual(engine.prompt_history[-1], 1000.0)
+
+    def test_sglang_realtime_series_not_created_yet(self):
+        # SGLang creates a mode's series on its first token: before the first
+        # decode step the family exists without it, which is zero.
+        engine = self._sglang_state(range(10, 16), realtime_modes=('prefill_compute',)).engine()
+        self.assertEqual(engine.gen_tokens_per_s, 0.0)
+        self.assertAlmostEqual(engine.prompt_tokens_per_s, 800.0)
+
+    def test_sglang_finished_request_counters_without_realtime(self):
+        engine = self._sglang_state(range(10, 16), realtime_modes=()).engine()
+        self.assertEqual(engine.gen_tokens_per_s, 0.0)
+        self.assertEqual(engine.prompt_tokens_per_s, 0.0)
+
+
+def timeline_payload(t, graphs_ns, busy_ns, gaps_ns, devices=1):
+    """A graph-replaying workload with the CUPTI device timeline counters:
+    cumulative graph time, and per device busy time and idle-gap sum."""
+    stamp = fx.START_NS + int(t * fx.NS)
+    metrics = [fx._profile('cuda_graphs_nanoseconds', {fx.GRAPH_SIG: (graphs_ns, 1)},
+                           fx.ROOT_PID, stamp)]
+    resources = []
+    for i in range(devices):
+        tags = {'device.uuid': f'GPU-{i:04x}'}
+        metrics.append(fx._metric('cuda_device_busy_nanoseconds', 'counter',
+                                  {'total': busy_ns}, tags, stamp))
+        metrics.append(fx._metric('cuda_device_idle_gap_nanoseconds', 'histogram',
+                                  {'count': 1, 'sum': gaps_ns, 'min': None, 'max': None,
+                                   'mean': None, 'p50': None, 'p95': None,
+                                   'bins': None, 'counts': None}, tags, stamp))
+        resources.append({'kind': 'device', 'tags': tags, 'attributes': {},
+                          'first_seen_ts': 0, 'last_seen_ts': 0})
+    return {'payload_ns': stamp, 'start_ns': fx.START_NS, 'metrics': metrics,
+            'errors': [], 'resources': resources}
+
+
+def timeline_state(*payloads):
+    state = TopState(window=1.0)
+    for payload in payloads:
+        state.update(payload)
+    return state
+
+
+class GpuTimelineTest(unittest.TestCase):
+    def test_long_record_is_divided_by_the_timeline_it_covers(self):
+        # A 6.25 s graph replay reported in a 1 s window: 625 % of wall time,
+        # but it covers 6.25 s of busy timeline after a 0.1 s gap.
+        state = timeline_state(timeline_payload(10, 0, 0, 0),
+                               timeline_payload(11, int(6.25e9), int(6.25e9), int(0.1e9)))
+        view = state.gpu_time()
+        self.assertTrue(view.available)
+        self.assertAlmostEqual(view.graphs, 6.25 / 6.35 * 100.0)
+        rows = state.table('graphs')
+        self.assertAlmostEqual(rows[0].share_pct, 6.25 / 6.35 * 100.0)
+        # rates stay per wall second
+        self.assertAlmostEqual(rows[0].ns_per_s, 6.25e9)
+
+    def test_decode_steps_read_steady(self):
+        # Two or three 0.45 s steps land in a 1 s window; either way the GPU
+        # was busy for all of the timeline they cover.
+        two = timeline_state(timeline_payload(10, 0, 0, 0),
+                             timeline_payload(11, int(0.9e9), int(0.9e9), 1000))
+        three = timeline_state(timeline_payload(10, 0, 0, 0),
+                               timeline_payload(11, int(1.35e9), int(1.35e9), 1000))
+        self.assertAlmostEqual(two.gpu_time().graphs, 100.0, places=3)
+        self.assertAlmostEqual(three.gpu_time().graphs, 100.0, places=3)
+
+    def test_window_with_nothing_finished(self):
+        state = timeline_state(timeline_payload(10, int(5e9), int(5e9), 0),
+                               timeline_payload(11, int(5e9), int(5e9), 0))
+        self.assertFalse(state.gpu_time().available)
+        self.assertIsNone(state.table('graphs')[0].share_pct)
+
+    def test_timeline_summed_over_devices(self):
+        # Each device busy 0.8 s after a 0.2 s gap: 2 s of timeline in all.
+        state = timeline_state(timeline_payload(10, 0, 0, 0, devices=2),
+                               timeline_payload(11, int(1.6e9), int(0.8e9), int(0.2e9), devices=2))
+        self.assertAlmostEqual(state.gpu_time().graphs, 80.0)
+
+    def test_cumulative_view_unchanged(self):
+        state = timeline_state(timeline_payload(10, 0, 0, 0),
+                               timeline_payload(11, int(6.25e9), int(6.25e9), int(0.1e9)))
+        view = state.gpu_time(cumulative=True)
+        # totals over the instance uptime (11 s), as before
+        self.assertAlmostEqual(view.graphs, 6.25 / 11 * 100.0)
+
 
 class GpuTimeTest(unittest.TestCase):
     def test_busy_fractions(self):
