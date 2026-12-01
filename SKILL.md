@@ -177,6 +177,7 @@ Then read `http://127.0.0.1:18259/signals` locally either way. On Linux, `docker
 4. Check the `cuda_sync_nanoseconds` profile and `cuda_memcpy_nanoseconds` profile/byte counters — heavy host synchronization or transfer volume signals CPU/IO bottlenecks.
 5. On a multi-GPU or multi-node job, check the `nic_*` byte rates and error counters — a saturated or congested link, or one port carrying far more than its peers, explains collective and all-to-all time that kernel profiles only show as long communication kernels.
 6. Correlate with engine metrics (queue depth, running requests, token throughput) from the Prometheus import.
+7. Reading from the platform? Check the `detected_*` metrics first (see "Detected metrics" below): each is an amount already lost, so a non-zero one says where to look. They exist only on the platform, never in the local `/signals` payload.
 
 Each read is the latest snapshot; trends come from diffing cumulative counts/sums between reads. When and how often to read is yours to decide — per benchmark run, per iteration, or continuously.
 
@@ -307,6 +308,28 @@ curl -s -H "X-API-Key: $GRAPHSIGNAL_API_KEY" \
 ```
 
 `instance_id` is required (take it from `/api/v1/instances` or from the local payload's `context`). `start` is required: counters, histograms and profiles accumulate from that instant to the snapshot instant, rather than from run start — production instances can run longer than the server retains data. The payload echoes it as `start_ns`, where the local endpoint reports the instance start. Pass `end=<epoch seconds>` for a snapshot as of that moment instead of now. Consecutive reads tile without double counting when each passes the previous response's `payload_ns / 1e9` as its `start`.
+
+### Detected metrics
+
+The platform derives `detected_*` metrics every minute from what the profiler uploads, and the Signals API returns them for an instance like any other metric. (The profiler does not send them itself; anything that uploads a `detected_*` metric adds to the platform's amounts.) Each is a **counter of an amount lost in that minute**, written only when non-zero: a series that is present is room for improvement or something that went wrong; one that is absent means nothing was lost, or that its inputs were not reported (check them in the right-hand column). Tags: `instance.id`, `host.name`, `model.name`, `engine.name`, `engine.version`, plus `device.uuid` or `nic.device`/`nic.port` where noted. Divide by the window (or by GPU count × window) for a share.
+
+| Metric | A non-zero amount means | Needs |
+|---|---|---|
+| `detected_gpu_unloaded_seconds` (per device) | GPU-seconds with no request running: allocated and idle; fewer GPUs would serve the same traffic. | engine running requests |
+| `detected_small_batch_seconds` | Loaded time with at most 2 requests running: decode is memory-bound at that batch size, so most GPU compute is idle; the traffic fits on fewer GPUs. | engine running requests |
+| `detected_kv_cache_underused_seconds` | Loaded time with KV cache usage below 20% and no request waiting: the memory reserved for the KV cache is mostly empty. | engine KV cache usage, waiting requests |
+| `detected_gpu_starved_seconds` (per device) | Requests running, GPU not executing: the host sets the pace — scheduling, tokenization, sync. | running requests, `cuda_device_busy_nanoseconds` (else `gpu_utilization_percent`) |
+| `detected_queue_saturated_seconds` | Requests waiting for capacity, in minutes where ≥ 10% of requests queued longer than 0.3 s: the engine was full. (A request or two waiting between scheduler steps on a busy engine is not counted.) | engine waiting requests, queue-time histogram |
+| `detected_kv_cache_saturated_seconds` | KV cache ≥ 95%: memory-limited, preemption likely. | engine KV cache usage |
+| `detected_host_thread_saturated_seconds` | Loaded time in minutes where one thread used ≥ 90% of a core **and** even the busiest GPU starved ≥ 20% of loaded time: a single-threaded step caps throughput. (SGLang's scheduler spins a full core even idle, so CPU share alone is not counted.) | `process_threads_cpu_nanoseconds`, GPU busy time |
+| `detected_cpu_contention_seconds` | Loaded time in minutes where threads waited ≥ 20% of their runnable time for a CPU: the host is oversubscribed. | `process_threads_cpu/wait_nanoseconds` |
+| `detected_gpu_throttled_seconds{reason}` (per device) | Clocks reduced for `power`, `thermal` or `hw_slowdown` (NVIDIA only). | `gpu_clocks_throttle_reasons` |
+| `detected_gpu_imbalance_seconds` | Busy seconds of the busiest GPU minus the least busy (2+ GPUs): the others wait for the slowest. | `cuda_device_busy_nanoseconds` (else utilization) |
+| `detected_nic_saturated_seconds` (per port) | Port moving ≥ 90% of link rate. | `nic_*_bytes`, `nic_link_rate_gigabits_per_second` |
+| `detected_bottleneck_seconds{kind}` | Loaded time attributed to the first limit that applied: `throttled`, `memory_bound`, `network_bound`, `host_bound` (even the busiest GPU starved), `gpu_bound` (queue saturated). A GPU idling on a busier peer is imbalance, not host-bound. | the metrics above |
+| `detected_slo_violation_requests{objective}` | Observations over `ttft` 1 s, `queue_time` 0.5 s, `inter_token` 0.1 s, `e2e` 10 s, from the engine's histograms. | engine latency histograms |
+| `detected_goodput_loss_tokens` | Generated tokens × the worst violation share: an estimate of tokens served too slowly. | generation tokens, latency histograms |
+| `detected_failed_requests{kind}` | `rejected` (HTTP 4xx), `error` (engine error or 5xx), `aborted`, on serving endpoints. | engine outcome and HTTP status counters |
 
 
 ## Reporting issues
