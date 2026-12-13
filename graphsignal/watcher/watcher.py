@@ -52,6 +52,8 @@ class Watcher:
             api_key=None,
             api_base=None,
             tags=None,
+            environment_name=None,
+            deployment_id=None,
             debug_mode=False,
             target_pid=None,
             metrics_port=None,
@@ -76,6 +78,8 @@ class Watcher:
         self._tags = {}
         if tags:
             self._tags.update(tags)
+        self._environment_name = environment_name
+        self._deployment_id = deployment_id
 
         self.debug_mode = debug_mode
 
@@ -128,6 +132,14 @@ class Watcher:
 
         if 'instance.id' not in self._tags:
             self.set_tag('instance.id', uuid_sha1(size=12))
+
+        # Optional, unlike instance.id: nothing is invented when they are not
+        # set, so a run that names neither carries neither tag.
+        for key, value in (('environment.name', self._environment_name),
+                           ('deployment.id', self._deployment_id)):
+            value = str(value).strip() if value is not None else ''
+            if value:
+                self.set_tag(key, value)
 
         self._metric_store = MetricStore()
         self._resource_store = ResourceStore()

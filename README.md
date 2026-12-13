@@ -223,6 +223,8 @@ graphsignal-run vllm serve <model> --port 8001
 
 Without the key, no profiling data is ever uploaded. With it, the profiler additionally uploads new signals once per second to `https://api.graphsignal.com/api/v1/ingest` (override the base with `GRAPHSIGNAL_API_BASE`). The local `/signals` endpoint works the same either way.
 
+Two optional variables say where a run belongs, which keeps runs apart when several environments or deployments report under one API key: `GRAPHSIGNAL_ENVIRONMENT_NAME` (e.g. `production`, `lab`) sets the `environment.name` tag, and `GRAPHSIGNAL_DEPLOYMENT_ID` sets the `deployment.id` tag. Give every instance of one deployment the same id and change it when the configuration changes. Neither tag exists unless its variable is set.
+
 Uploaded signals are read back with the same API key: `GET /api/v1/instances` lists the instances that have reported, and `GET /api/v1/signals?instance_id=<id>` returns an instance's signals snapshot in the same shape as the local `/signals` payload. See the [Signals API reference](https://graphsignal.com/docs/reference/signals-api/) for usage.
 
 

@@ -51,6 +51,13 @@ Leading flags (before the command):
 
 Set `GRAPHSIGNAL_DEBUG=1` for verbose diagnostics.
 
+Two optional environment variables say where a run belongs. Set them before `graphsignal-run` when more than one environment or deployment reports under the same API key:
+
+- `GRAPHSIGNAL_ENVIRONMENT_NAME` — the environment the run belongs to, e.g. `production` or `lab`. Becomes the `environment.name` tag.
+- `GRAPHSIGNAL_DEPLOYMENT_ID` — the deployment this run is part of: one configuration of the workload put live. Give every instance of that deployment the same value, keep it across restarts, and change it when the configuration changes. Becomes the `deployment.id` tag.
+
+Neither tag exists unless its variable is set. When set, they appear in the `/signals` `context`, as `environment_name` and `deployment_id` labels on `/metrics`, and in an uploaded instance's `tags`.
+
 ## Typical workflow (reference)
 
 One optimization iteration, for reference — not a prescription. Steps marked *optional* are skipped when they don't apply, and the order is yours to adapt:
@@ -298,7 +305,7 @@ curl -s -H "X-API-Key: $GRAPHSIGNAL_API_KEY" \
   "https://api.graphsignal.com/api/v1/instances"
 ```
 
-Returns `{"instances": [{"instance_id", "resource_id", "tags", "attributes", "first_seen_ts", "last_seen_ts"}]}` for the last 24 hours by default; pass `start`/`end` (epoch seconds) for another window.
+Returns `{"instances": [{"instance_id", "resource_id", "tags", "attributes", "first_seen_ts", "last_seen_ts"}]}` for the last 24 hours by default; pass `start`/`end` (epoch seconds) for another window. An instance's `tags` include `environment.name` and `deployment.id` when the run set them (see Run): use them to tell environments apart and to find the instances behind one deployment.
 
 Read an instance's counter snapshot — the same shape as the local `/signals` payload above (the top block is `platform` instead of `profiler`):
 
