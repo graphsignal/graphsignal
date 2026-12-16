@@ -305,7 +305,16 @@ curl -s -H "X-API-Key: $GRAPHSIGNAL_API_KEY" \
   "https://api.graphsignal.com/api/v1/instances"
 ```
 
-Returns `{"instances": [{"instance_id", "resource_id", "tags", "attributes", "first_seen_ts", "last_seen_ts"}]}` for the last 24 hours by default; pass `start`/`end` (epoch seconds) for another window. An instance's `tags` include `environment.name` and `deployment.id` when the run set them (see Run): use them to tell environments apart and to find the instances behind one deployment.
+Returns `{"instances": [{"instance_id", "resource_id", "tags", "attributes", "first_seen_ts", "last_seen_ts"}]}` for the last 24 hours by default; pass `start`/`end` (epoch seconds) for another window. An instance's `tags` include `environment.name` and `deployment.id` when the run set them (see Run). To list only one environment's or one deployment's instances, pass `environment_name=<value>` and/or `deployment_id=<value>`.
+
+List deployments, the instances grouped by `deployment.id`:
+
+```bash
+curl -s -H "X-API-Key: $GRAPHSIGNAL_API_KEY" \
+  "https://api.graphsignal.com/api/v1/deployments?environment_name=production"
+```
+
+Returns `{"deployments": [{"deployment_id", "environment_name", "first_seen_ts", "last_seen_ts", "instance_ids", "tags"}]}`, newest first, over the same default window; `environment_name` is optional. `tags` holds `model.name`, `engine.name` and `engine.version` where the instances agree. Nothing is measured here: to compare two deployments, read each of their instances with the signals endpoint below over the same window and add up.
 
 Read an instance's counter snapshot — the same shape as the local `/signals` payload above (the top block is `platform` instead of `profiler`):
 
@@ -318,7 +327,7 @@ curl -s -H "X-API-Key: $GRAPHSIGNAL_API_KEY" \
 
 ### Detected metrics
 
-The platform derives `detected_*` metrics every minute from what the profiler uploads, and the Signals API returns them for an instance like any other metric. (The profiler does not send them itself; anything that uploads a `detected_*` metric adds to the platform's amounts.) Each is a **counter of an amount lost in that minute**, written only when non-zero: a series that is present is room for improvement or something that went wrong; one that is absent means nothing was lost, or that its inputs were not reported (check them in the right-hand column). Tags: `instance.id`, `host.name`, `model.name`, `engine.name`, `engine.version`, plus `device.uuid` or `nic.device`/`nic.port` where noted. Divide by the window (or by GPU count × window) for a share.
+The platform derives `detected_*` metrics every minute from what the profiler uploads, and the Signals API returns them for an instance like any other metric. (The profiler does not send them itself; anything that uploads a `detected_*` metric adds to the platform's amounts.) Each is a **counter of an amount lost in that minute**, written only when non-zero: a series that is present is room for improvement or something that went wrong; one that is absent means nothing was lost, or that its inputs were not reported (check them in the right-hand column). Tags: `instance.id`, `host.name`, `model.name`, `engine.name`, `engine.version`, `environment.name` and `deployment.id` when the run set them, plus `device.uuid` or `nic.device`/`nic.port` where noted. Divide by the window (or by GPU count × window) for a share.
 
 | Metric | A non-zero amount means | Needs |
 |---|---|---|
