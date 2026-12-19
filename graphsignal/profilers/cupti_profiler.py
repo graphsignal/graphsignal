@@ -2,6 +2,7 @@ import logging
 import os
 import platform
 import re
+import subprocess
 import sys
 from typing import Optional
 
@@ -15,7 +16,11 @@ class CuptiProfiler:
     """
 
     @staticmethod
-    def setup_env_vars(cuda_graph_trace: Optional[str] = None) -> bool:
+    def setup_env_vars(cuda_graph_trace: Optional[str] = None,
+                       cuda_major: Optional[int] = None) -> bool:
+        """`cuda_major` is the CUDA major version the workload's own runtime
+        uses, for a launcher that knows it (an engine bundling its runtime);
+        otherwise it is detected from this environment."""
         # Set the graph-trace mode before the platform/CUDA checks: the native
         # library reads GRAPHSIGNAL_CUDA_GRAPH_TRACE at injection time, and the
         # flag must win over an inherited value regardless of whether this
@@ -26,22 +31,33 @@ class CuptiProfiler:
             logger.debug("CUPTI not supported on this platform")
             return False
 
-        cuda_major = _detect_cuda_major()
+        if cuda_major is None:
+            cuda_major = _detect_cuda_major()
         if not cuda_major:
-            logger.debug("CUDA not available, skipping CUPTI env setup")
+            if _nvidia_gpu_present():
+                logger.warning(
+                    "GPU kernel profiling is off: an NVIDIA GPU is present but no CUDA "
+                    "runtime was found. If the workload brings its own, set CUDA_VERSION "
+                    "to its version (e.g. CUDA_VERSION=12) and install the matching "
+                    "extra (graphsignal[cu12] or graphsignal[cu13])."
+                )
+            else:
+                logger.debug("CUDA not available, skipping CUPTI env setup")
             return False
 
-        if not _ensure_cuda_injection64_path():
+        if not _ensure_cuda_injection64_path(cuda_major):
             logger.debug("CUPTI profiler shared library not found")
             return False
 
         if not _ensure_libcupti_ld_library_path(prefer_major=cuda_major):
             logger.warning(
-                "libcupti.so not found (CUDA %s detected), skipping CUPTI env setup. "
-                "Install Graphsignal Python package with CUPTI extras (graphsignal[cu12] or graphsignal[cu13]) "
-                "or install a CUDA toolkit that includes CUPTI (e.g. libcupti-dev / cuda-toolkit-%s-x).",
-                cuda_major, cuda_major,
+                "GPU kernel profiling is likely off: libcupti.so.%s not found (the workload uses CUDA %s). "
+                "Install the Graphsignal Python package with the matching CUPTI extra (graphsignal[cu%s]) "
+                "or a CUDA toolkit that includes CUPTI (e.g. libcupti-dev / cuda-toolkit-%s-x).",
+                cuda_major, cuda_major, cuda_major, cuda_major,
             )
+            # CUDA_INJECTION64_PATH stays set: a workload that loads a libcupti
+            # of its own (torch ships one) still gets the injection library.
             return False
 
         logger.debug("CUPTI env setup complete (cuda %s)", cuda_major)
@@ -65,15 +81,17 @@ def _set_cuda_graph_trace(cuda_graph_trace: Optional[str]) -> None:
     logger.debug("%s=%s", CUDA_GRAPH_TRACE_ENV_VAR, cuda_graph_trace)
 
 
-def _packaged_cupti_so_path() -> Optional[str]:
+def _nvidia_gpu_present() -> bool:
+    # The device node, not /proc/driver/nvidia: the latter is also visible in a
+    # container that was given no GPU.
+    return os.path.exists('/dev/nvidiactl')
+
+
+def _packaged_cupti_so_path(cuda_major: int) -> Optional[str]:
     try:
         from importlib import resources
 
-        cuda_major = _detect_cuda_major()
         arch = _detect_arch_tag()
-
-        if cuda_major is None:
-            return None
 
         candidate = resources.files("graphsignal").joinpath(
             "_native", f"{arch}-cu{cuda_major}", "libgscuptiprof.so"
@@ -142,7 +160,7 @@ def _detect_cuda_major() -> Optional[int]:
     return None
 
 
-def _ensure_cuda_injection64_path() -> Optional[str]:
+def _ensure_cuda_injection64_path(cuda_major: int) -> Optional[str]:
     if not sys.platform.startswith("linux"):
         return None
 
@@ -150,12 +168,37 @@ def _ensure_cuda_injection64_path() -> Optional[str]:
     if existing:
         return existing
 
-    p = _packaged_cupti_so_path()
+    p = _packaged_cupti_so_path(cuda_major)
     if not p:
         return None
 
     os.environ["CUDA_INJECTION64_PATH"] = p
     return p
+
+
+def _loader_finds_libcupti(prefer_major: Optional[int]) -> bool:
+    """Whether the dynamic loader finds libcupti of this major on its own."""
+    import ctypes.util
+
+    name = ctypes.util.find_library("cupti")
+    if not name:
+        return False
+    if prefer_major not in (12, 13):
+        return True
+    if re.search(rf"\.so\.{prefer_major}(\.|$)", name):
+        return True
+    # find_library names one version; the loader cache may hold several.
+    for ldconfig in ("/sbin/ldconfig", "/usr/sbin/ldconfig"):
+        if not os.path.exists(ldconfig):
+            continue
+        try:
+            out = subprocess.run([ldconfig, "-p"], capture_output=True, text=True,
+                                 timeout=10).stdout
+            return re.search(rf"^\s*libcupti\.so\.{prefer_major}\s", out, re.M) is not None
+        except Exception as exc:
+            logger.debug("Failed to read the loader cache: %s", exc)
+            return False
+    return False
 
 
 def _ensure_libcupti_ld_library_path(*, prefer_major: Optional[int] = None) -> bool:
@@ -167,12 +210,10 @@ def _ensure_libcupti_ld_library_path(*, prefer_major: Optional[int] = None) -> b
     else:
         sonames = ("libcupti.so.13", "libcupti.so.12", "libcupti.so")
 
+    # The injection library links to one exact soname, so a libcupti of another
+    # major does not do: the search goes on past it.
     def _has_libcupti(d: str) -> bool:
-        if not os.path.isdir(d):
-            return False
-        if any(os.path.exists(os.path.join(d, s)) for s in sonames):
-            return True
-        return any(e.startswith("libcupti.so") for e in os.listdir(d))
+        return any(os.path.exists(os.path.join(d, s)) for s in sonames)
 
     def _prepend(lib_dir: str) -> None:
         existing = os.environ.get("LD_LIBRARY_PATH", "")
@@ -181,8 +222,7 @@ def _ensure_libcupti_ld_library_path(*, prefer_major: Optional[int] = None) -> b
             os.environ["LD_LIBRARY_PATH"] = ":".join([lib_dir] + dirs)
             logger.debug("Added CUPTI lib dir to LD_LIBRARY_PATH: %s", lib_dir)
 
-    import ctypes.util
-    if ctypes.util.find_library("cupti"):
+    if _loader_finds_libcupti(prefer_major):
         return True
 
     try:
@@ -207,9 +247,9 @@ def _ensure_libcupti_ld_library_path(*, prefer_major: Optional[int] = None) -> b
                 dist = _meta.distribution(dist_name)
                 for f in dist.files or ():
                     if "libcupti.so" in str(f):
-                        full_path = str(dist.locate_file(f))
-                        if os.path.exists(full_path):
-                            _prepend(os.path.dirname(full_path))
+                        lib_dir = os.path.dirname(str(dist.locate_file(f)))
+                        if _has_libcupti(lib_dir):
+                            _prepend(lib_dir)
                             return True
             except _meta.PackageNotFoundError:
                 continue

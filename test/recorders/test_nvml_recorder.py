@@ -344,3 +344,38 @@ class RecordNvLinkTest(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class GpuUtilizationTest(unittest.TestCase):
+    """Runs without a GPU: the NVML calls are patched."""
+
+    def _read(self, samples, rates):
+        def call(result):
+            def fn(*args):
+                if isinstance(result, Exception):
+                    raise result
+                return result
+            return fn
+        with patch.object(nvml_mod, 'nvmlDeviceGetSamples', call(samples), create=True), \
+                patch.object(nvml_mod, 'nvmlDeviceGetUtilizationRates', call(rates), create=True):
+            return nvml_mod._gpu_utilization('handle', 1)
+
+    @staticmethod
+    def _samples(*values):
+        return (nvml_mod.NVML_VALUE_TYPE_UNSIGNED_INT,
+                [SimpleNamespace(sampleValue=SimpleNamespace(uiVal=v)) for v in values])
+
+    def test_averages_the_samples(self):
+        self.assertEqual(self._read(self._samples(90, 70), RuntimeError()), 80.0)
+
+    def test_idle_is_zero_not_missing(self):
+        self.assertEqual(self._read(self._samples(0, 0), RuntimeError()), 0.0)
+
+    def test_no_sample_in_the_window_reads_the_current_rate(self):
+        # GB10: nvmlDeviceGetSamples answers "not found" for any recent time.
+        rates = SimpleNamespace(gpu=96, memory=0)
+        self.assertEqual(self._read(RuntimeError('not found'), rates), 96.0)
+        self.assertEqual(self._read((1, []), rates), 96.0)
+
+    def test_unsupported_is_none(self):
+        self.assertIsNone(self._read(RuntimeError(), RuntimeError()))

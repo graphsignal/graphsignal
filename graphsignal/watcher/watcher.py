@@ -52,7 +52,6 @@ class Watcher:
             api_key=None,
             api_base=None,
             tags=None,
-            environment_name=None,
             deployment_id=None,
             debug_mode=False,
             target_pid=None,
@@ -78,7 +77,6 @@ class Watcher:
         self._tags = {}
         if tags:
             self._tags.update(tags)
-        self._environment_name = environment_name
         self._deployment_id = deployment_id
 
         self.debug_mode = debug_mode
@@ -112,6 +110,13 @@ class Watcher:
         self._global_recorders: list = []
         self._child_recorders: dict = {}
         self._recorders_lock = threading.Lock()
+        # Descendants no recorder has asked for or excluded yet (pid → args),
+        # offered again every tick.
+        self._candidates: Dict[int, str] = {}
+        self._candidates_lock = threading.Lock()
+        # Ollama only: the names of the models its runners serve, shared
+        # between OllamaRecorder and the runners' recorders.
+        self._ollama_models = None
 
         self._target_terminated_event = threading.Event()
         self._shutdown_started = False
@@ -133,13 +138,11 @@ class Watcher:
         if 'instance.id' not in self._tags:
             self.set_tag('instance.id', uuid_sha1(size=12))
 
-        # Optional, unlike instance.id: nothing is invented when they are not
-        # set, so a run that names neither carries neither tag.
-        for key, value in (('environment.name', self._environment_name),
-                           ('deployment.id', self._deployment_id)):
-            value = str(value).strip() if value is not None else ''
-            if value:
-                self.set_tag(key, value)
+        # Optional, unlike instance.id: a run with no id and no default from
+        # the launcher carries no deployment.id tag.
+        deployment_id = str(self._deployment_id).strip() if self._deployment_id is not None else ''
+        if deployment_id:
+            self.set_tag('deployment.id', deployment_id)
 
         self._metric_store = MetricStore()
         self._resource_store = ResourceStore()
@@ -178,7 +181,8 @@ class Watcher:
         # created from the pid alone, kept out of the on_target_created set.
         from graphsignal.recorders.log_recorder import LogRecorder
 
-        recorder = LogRecorder(root_pid=self._target_pid, pid=pid, args=None)
+        recorder = LogRecorder(root_pid=self._target_pid, pid=pid, args=None,
+                               engine=self._engine)
         # Registered before on_target_created runs; that handler extends this
         # list rather than replacing it, so this recorder is preserved.
         with self._recorders_lock:
@@ -230,6 +234,11 @@ class Watcher:
                      health_path=self._health_path,
                      health_host=self._health_host,
                      engine=self._engine)))
+        if self._engine == 'ollama' and self._health_port is not None:
+            specs.append((
+                'graphsignal.recorders.ollama_recorder', 'OllamaRecorder',
+                dict(host=self._health_host, port=self._health_port,
+                     models=self._ollama_model_names())))
         if self._dcgm_exporter_url is not None:
             # After NVMLRecorder, whose device resources scope it to this
             # workload's GPUs.
@@ -240,6 +249,7 @@ class Watcher:
             ('graphsignal.recorders.process_recorder', 'ProcessRecorder', {}),
             ('graphsignal.recorders.thread_recorder', 'ThreadRecorder', {}),
             ('graphsignal.recorders.shm_recorder', 'ShmRecorder', {}),
+            ('graphsignal.recorders.cuda_runtime_recorder', 'CudaRuntimeRecorder', {}),
         ])
         recorders = []
         for module_name, class_name, kwargs in specs:
@@ -259,18 +269,88 @@ class Watcher:
                 logger.error('Failed to set up recorder %s for target pid %s',
                              type(recorder).__name__, self._target_pid, exc_info=True)
 
-    def on_child_created(self, pid, args):
+    def _ollama_model_names(self):
+        from graphsignal.recorders.ollama_recorder import OllamaModels
+        with self._recorders_lock:
+            if self._ollama_models is None:
+                self._ollama_models = OllamaModels()
+            return self._ollama_models
+
+    def _child_recorder_classes(self):
         from graphsignal.recorders.process_recorder import ProcessRecorder
         from graphsignal.recorders.thread_recorder import ThreadRecorder
         from graphsignal.recorders.shm_recorder import ShmRecorder
 
-        recorders = [
-            ProcessRecorder(root_pid=self._target_pid, pid=pid, args=args),
-            ThreadRecorder(root_pid=self._target_pid, pid=pid, args=args),
-            ShmRecorder(root_pid=self._target_pid, pid=pid, args=args),
-        ]
+        classes = [ProcessRecorder, ThreadRecorder, ShmRecorder]
+        if self._engine == 'ollama':
+            from graphsignal.recorders.llama_server_recorder import LlamaServerRecorder
+            classes.append(LlamaServerRecorder)
+        return classes
+
+    def _create_child_recorders(self, pid, args):
+        from graphsignal.recorders.llama_server_recorder import LlamaServerRecorder
+
+        recorders = []
+        for cls in self._child_recorder_classes():
+            kwargs = {}
+            if cls is LlamaServerRecorder:
+                kwargs = dict(models=self._ollama_model_names())
+            recorders.append(cls(root_pid=self._target_pid, pid=pid, args=args, **kwargs))
+        return recorders
+
+    def on_child_created(self, pid, args):
+        with self._candidates_lock:
+            self._candidates[pid] = args
+        self._decide(pid)
+
+    def _decide_candidates(self):
+        with self._candidates_lock:
+            pids = list(self._candidates)
+        for pid in pids:
+            self._decide(pid)
+
+    def _decide(self, pid):
+        """Observes a candidate that a recorder asks for, drops one that a
+        recorder excludes, and leaves any other for the next tick."""
         with self._recorders_lock:
-            self._child_recorders[pid] = recorders
+            run_wide = {type(r) for r in self._global_recorders}
+        classes = list(run_wide) + [c for c in self._child_recorder_classes()
+                                    if c not in run_wide]
+
+        def answers(method):
+            for cls in classes:
+                try:
+                    if getattr(cls, method)(pid):
+                        return cls
+                except Exception:
+                    logger.debug('%s.%s(%s) failed', cls.__name__, method, pid,
+                                 exc_info=True)
+            return None
+
+        # Decided and registered under one lock, so a termination reported
+        # meanwhile finds the process either still a candidate or observed.
+        with self._candidates_lock:
+            if pid not in self._candidates:
+                return
+            excluded_by = answers('excludes')
+            if excluded_by is not None:
+                del self._candidates[pid]
+                logger.debug('Not observing process %s, excluded by %s',
+                             pid, excluded_by.__name__)
+                return
+            observed_by = answers('observes')
+            if observed_by is None:
+                return
+            args = self._candidates.pop(pid)
+            try:
+                recorders = self._create_child_recorders(pid, args)
+            except Exception:
+                logger.error('Failed to create recorders for child pid %s', pid,
+                             exc_info=True)
+                return
+            with self._recorders_lock:
+                self._child_recorders[pid] = recorders
+        logger.debug('Observing process %s for %s', pid, observed_by.__name__)
 
         for recorder in recorders:
             try:
@@ -280,13 +360,22 @@ class Watcher:
                              type(recorder).__name__, pid, exc_info=True)
 
     def on_child_terminated(self, pid):
+        with self._candidates_lock:
+            self._candidates.pop(pid, None)
         with self._recorders_lock:
             recorders = self._child_recorders.pop(pid, [])
+            run_wide = list(self._global_recorders)
         for recorder in recorders:
             try:
                 recorder.shutdown()
             except Exception:
                 logger.error('Failed to shutdown recorder %s for child pid %s',
+                             type(recorder).__name__, pid, exc_info=True)
+        for recorder in run_wide:
+            try:
+                recorder.on_child_terminated(pid)
+            except Exception:
+                logger.error('Recorder %s failed on the end of child pid %s',
                              type(recorder).__name__, pid, exc_info=True)
 
     def on_target_terminated(self):
@@ -388,6 +477,8 @@ class Watcher:
         with self._recorders_lock:
             self._global_recorders = []
             self._child_recorders = {}
+        with self._candidates_lock:
+            self._candidates = {}
 
         if self._collector:
             try:
@@ -434,6 +525,11 @@ class Watcher:
     def collector(self):
         return self._collector
 
+    def observed_pids(self):
+        """The target and the descendants being observed."""
+        with self._recorders_lock:
+            return [self._target_pid] + list(self._child_recorders)
+
     def recorders(self):
         with self._recorders_lock:
             global_recs = list(self._global_recorders)
@@ -447,6 +543,10 @@ class Watcher:
         return self._tags.copy()
 
     def emit_tick(self):
+        try:
+            self._decide_candidates()
+        except Exception:
+            logger.error('Error deciding which processes to observe', exc_info=True)
         last_exc = None
         for recorder in self.recorders():
             try:

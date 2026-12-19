@@ -27,6 +27,14 @@ _SHM_DIR_PREFIX = 'graphsignal_'
 # A metrics file is a full cumulative snapshot; anything larger is not read.
 MAX_FILE_BYTES = 32 * 1024 * 1024
 
+# Dirs of processes too short-lived for the pid monitor to see have no
+# recorder to remove them, so the sweep repeats.
+SWEEP_INTERVAL_SEC = 60.0
+# A live writer renames a file into its dir every second. An untouched dir is
+# abandoned; a fresh one may belong to a process this pid namespace does not
+# show (containers sharing /dev/shm), so a missing pid alone is not enough.
+STALE_AFTER_SEC = 60.0
+
 # Context keys published by metric writers, mapped to metric tags.
 _CONTEXT_TAG_MAP = {
     'rank': 'process.rank',
@@ -48,6 +56,16 @@ class ShmRecorder(BaseRecorder):
         self._base_dir = shm_base_dir or _SHM_BASE
         self._file_start_ts = {}
         self._seen_log_ts = {}
+        self._next_sweep = None
+
+    @classmethod
+    def observes(cls, pid: int) -> bool:
+        # A native library publishes metrics from inside the process.
+        shm_dir = os.path.join(_SHM_BASE, f'{_SHM_DIR_PREFIX}{pid}')
+        if not is_owned_dir(shm_dir, pid):
+            return False
+        return any(os.path.isfile(path) and not os.path.islink(path)
+                   for path in glob.glob(os.path.join(shm_dir, '*.json')))
 
     def shm_dir(self):
         return os.path.join(self._base_dir, f'{_SHM_DIR_PREFIX}{self.pid}')
@@ -55,9 +73,10 @@ class ShmRecorder(BaseRecorder):
     def setup(self):
         if self.pid is None:
             return
-        # One sweep per watcher is enough; the root recorder does it.
+        # One sweeper per watcher is enough: the root recorder.
         if self.pid == self.root_pid:
             self._sweep_stale_dirs()
+            self._next_sweep = time.monotonic() + SWEEP_INTERVAL_SEC
 
     def shutdown(self):
         try:
@@ -69,6 +88,10 @@ class ShmRecorder(BaseRecorder):
     def on_tick(self):
         if self.pid is None:
             return
+        if self._next_sweep is not None and time.monotonic() >= self._next_sweep:
+            self._sweep_stale_dirs()
+            self._next_sweep = time.monotonic() + SWEEP_INTERVAL_SEC
+
         shm_dir = self.shm_dir()
         if not is_owned_dir(shm_dir, self.pid):
             return
@@ -89,7 +112,8 @@ class ShmRecorder(BaseRecorder):
                              filepath, exc_info=True)
 
     def _sweep_stale_dirs(self):
-        """Remove `graphsignal_<pid>` dirs whose pid is no longer alive."""
+        """Remove `graphsignal_<pid>` dirs whose pid is no longer alive and
+        that nothing has written to for STALE_AFTER_SEC."""
         try:
             for path in glob.glob(os.path.join(self._base_dir, _SHM_DIR_PREFIX + '*')):
                 if not os.path.isdir(path):
@@ -102,6 +126,8 @@ class ShmRecorder(BaseRecorder):
                     # Not a metrics dir (e.g. graphsignal_log_<pid>).
                     continue
                 try:
+                    if time.time() - os.stat(path).st_mtime < STALE_AFTER_SEC:
+                        continue
                     os.kill(pid, 0)
                 except ProcessLookupError:
                     shutil.rmtree(path, ignore_errors=True)

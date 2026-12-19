@@ -10,6 +10,7 @@ import threading
 import time
 from typing import List, NoReturn, Optional
 
+from graphsignal.launchers import deployment
 from graphsignal.launchers.command_utils import bind_listen_socket, start_watcher
 from graphsignal.signals.routes import DEFAULT_LISTEN_HOST, DEFAULT_LISTEN_PORT
 
@@ -214,15 +215,26 @@ def launch_supervised(argv: List[str], *,
                       health_path: Optional[str] = None,
                       health_host: Optional[str] = None,
                       engine: Optional[str] = None,
+                      deployment_engine: Optional[str] = None,
                       dcgm_exporter_url: Optional[str] = None,
                       listen_host: Optional[str] = None,
                       listen_port: Optional[int] = None) -> NoReturn:
     """Drop-in replacement for the `start_watcher(os.getpid()) + os.execv`
     launcher tail. Never returns. Kwargs mirror `start_watcher` (minus pid)
-    and are passed through with the target child's pid."""
+    and are passed through with the target child's pid.
+
+    `deployment_engine` names the engine for the default `deployment.id`
+    alone, where it is not `engine` (which the watcher acts on): TensorRT-LLM."""
     if not argv:
         print('graphsignal-run: no command specified')
         sys.exit(1)
+
+    # Read before the workload starts; an explicit GRAPHSIGNAL_DEPLOYMENT_ID,
+    # even an empty one, leaves nothing to compute.
+    default_deployment_id = None
+    if deployment.ENV_VAR not in os.environ:
+        default_deployment_id = deployment.default_deployment_id(
+            deployment_engine or engine, argv)
 
     listen_socket = _open_listen_socket(listen_host, listen_port)
 
@@ -299,6 +311,7 @@ def launch_supervised(argv: List[str], *,
                   health_path=health_path,
                   health_host=health_host,
                   engine=engine,
+                  default_deployment_id=default_deployment_id,
                   dcgm_exporter_url=dcgm_exporter_url,
                   listen_host=listen_host,
                   listen_port=listen_port,

@@ -23,6 +23,9 @@ TORCH_ELEMENTWISE = ('_ZN2at6native29vectorized_elementwise_kernelILi4EZZZNS0_22
                      'EEUlN3c108BFloat16EE0_EEvRNS_18TensorIteratorBaseERKT_ENKUlvE_clEvENKUlvE1_clEvEUliE_'
                      'NS_6detail5ArrayIPcLi2EEEEEviT0_T1_')
 
+GGML_MATVEC = ('_Z13mul_mat_vec_qIL9ggml_type12ELi1ELb1ELb0ELb1EEvPKvS2_PKi'
+               '31ggml_cuda_mm_fusion_args_devicePfj5uint3jjjS7_jjjS7_jjjj')
+
 
 class DemangleShortTest(unittest.TestCase):
     def test_nested_name_stops_at_template_args(self):
@@ -166,6 +169,46 @@ class ReadableNameTest(unittest.TestCase):
         self.assertEqual(name.category, 'gemm')
         self.assertEqual(name.library, 'cuBLAS')
         self.assertEqual(name.short, 'splitKreduce_kernel (cuBLAS)')
+
+    def test_ggml_matrix_kernels(self):
+        few = ('_Z13mul_mat_q_fewIL9ggml_type14ELi1ELi1ELb0ELb0EEvPKcPK4int4PKfS7_Pfiiiliiliilib'
+               'PKi')
+        cases = {
+            GGML_MATVEC: ('gemm', 'matvec q4_K', 'mul_mat_vec_q (ggml)'),
+            few: ('gemm', 'matmul q6_K (few rows)', 'mul_mat_q_few (ggml)'),
+            '_Z9mul_mat_qIL9ggml_type12ELi128ELb0EL9ggml_prec30ELb1ELb0EEvPKcS3_PKi':
+                ('gemm', 'matmul q4_K', 'mul_mat_q (ggml)'),
+            '_Z24mul_mat_q_stream_k_fixupIL9ggml_type12ELi128ELb0EL9ggml_prec30EEvPKi':
+                ('gemm', 'matmul q4_K (stream-k fixup)', 'mul_mat_q_stream_k_fixup (ggml)'),
+            '_Z17mul_mat_vec_q_moeIL9ggml_type12ELi1EEvPKv':
+                ('moe', 'moe matvec q4_K', 'mul_mat_vec_q_moe (ggml)'),
+            '_Z13mul_mat_vec_fI6__halfS0_Li1ELi256ELb0ELb0EfEvPKT_PKT5_PKi31ggml_cuda_mm_fusion_args_devicePfi':
+                ('gemm', 'matvec fp16', 'mul_mat_vec_f (ggml)'),
+            '_Z9mul_mat_fI7__half2Li32ELi2ELi8EEvPKT_PKfPfiiiiiiiiiiii':
+                ('gemm', 'matmul fp16', 'mul_mat_f'),
+            # A type newer than the table is still a matrix kernel.
+            '_Z9mul_mat_qIL9ggml_type99ELi128EEvPKc':
+                ('gemm', 'matmul quantized', 'mul_mat_q (ggml)'),
+        }
+        for symbol, expected in cases.items():
+            name = readable_name(symbol)
+            self.assertEqual((name.category, name.label, name.short), expected, symbol)
+
+    def test_ggml_other_kernels(self):
+        cases = {
+            '_Z10k_set_rowsIfl6__halfEvPKT_PKT0_PT1_llllllllllllll5uint3S9_S9_S9_S9_':
+                ('elementwise', 'set rows'),
+            '_Z16k_get_rows_floatIffEvPKT_PKiPT0_ll5uint3mmmmmmmmm': ('elementwise', 'get rows'),
+            '_Z11k_bin_bcastIXadL_ZN42_INTERNAL_9f680df4_11_binbcast_cu_6840010b6op_addEffEEfffJPKfEEvPKT0_':
+                ('elementwise', 'binary op (broadcast)'),
+            '_Z12soft_max_f32I6__halfEvPKfPKT_S2_Pf17soft_max_f32_args': ('softmax', 'softmax'),
+            '_Z13quantize_q8_1IfEvPKT_Pvlllllj5uint3': ('quant', 'quantize q8 1'),
+        }
+        for symbol, expected in cases.items():
+            name = readable_name(symbol)
+            self.assertEqual((name.category, name.label), expected, symbol)
+        attention = readable_name('_Z26flash_attn_combine_resultsILi128EEvPKfPK6float2Pfi')
+        self.assertEqual((attention.category, attention.library), ('attention', 'ggml'))
 
     def test_unknown_falls_back_to_other_with_short_name(self):
         name = readable_name(mangle('myapp', 'frobnicate_kernel'))

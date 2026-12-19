@@ -121,6 +121,7 @@ def _strip_demangled(text):
 _LIBRARIES = (
     ('vllm', 'vllm'),
     ('flashinfer', 'flashinfer'),
+    ('flash_attn_', 'ggml'),    # FlashAttention's own are flash::flash_fwd_…
     ('flash', 'flash'),
     ('at::native', 'at::native'),
     ('at::', 'at::native'),
@@ -145,8 +146,8 @@ def _library(symbol, short):
         return 'nccl'
     if re.match(r'^(sm\d+_|ampere_|hopper_|turing_|volta_|nvjet|cublas|gemv|gemm)', symbol, re.I):
         return 'cuBLAS'
-    if symbol.startswith('_Z'):
-        return None
+    if 'ggml_' in symbol:
+        return 'ggml'
     return None
 
 
@@ -220,7 +221,49 @@ _LABEL_PREFIXES = (
     ('PersistentVariableLengthMergeStates', ('attention', 'attention merge states (flashinfer)')),
     ('VariableLengthMergeStates', ('attention', 'attention merge states (flashinfer)')),
     ('MergeStates', ('attention', 'attention merge states')),
+    # ggml (llama.cpp, Ollama)
+    ('k_set_rows', ('elementwise', 'set rows')),
+    ('k_get_rows', ('elementwise', 'get rows')),
+    ('k_bin_bcast', ('elementwise', 'binary op (broadcast)')),
+    ('soft_max_f32', ('softmax', 'softmax')),
 )
+
+
+# ggml names its matrix kernels by operand, not by data type: mul_mat_q and
+# mul_mat_vec_q for quantized weights, mul_mat_f and mul_mat_vec_f for float
+# ones. The type is the first template argument, a `ggml_type` number (ggml.h).
+_GGML_MUL_MAT = re.compile(r'^mul_mat(_vec)?_([qf])(?=_|$)(.*)$')
+_GGML_TYPE = re.compile(r'ggml_type\)?(\d+)')
+_GGML_TYPES = {
+    0: 'fp32', 1: 'fp16', 2: 'q4_0', 3: 'q4_1', 6: 'q5_0', 7: 'q5_1', 8: 'q8_0',
+    10: 'q2_K', 11: 'q3_K', 12: 'q4_K', 13: 'q5_K', 14: 'q6_K',
+    16: 'iq2_xxs', 17: 'iq2_xs', 18: 'iq3_xxs', 19: 'iq1_s', 20: 'iq4_nl',
+    21: 'iq3_s', 22: 'iq2_s', 23: 'iq4_xs', 29: 'iq1_m', 30: 'bf16',
+    34: 'tq1_0', 35: 'tq2_0', 39: 'mxfp4', 40: 'nvfp4', 43: 'fp8',
+}
+
+
+def _ggml_mul_mat(symbol, function):
+    """(category, label) of a ggml matrix kernel, or None."""
+    m = _GGML_MUL_MAT.match(function)
+    if m is None:
+        return None
+    vec, operand, variant = m.groups()
+    parts = ['matvec' if vec else 'matmul']
+    if operand == 'q':
+        type_id = _GGML_TYPE.search(symbol)
+        dtype = _GGML_TYPES.get(int(type_id.group(1))) if type_id else None
+        parts.append(dtype or 'quantized')
+    else:
+        low = symbol.lower()
+        parts.append('bf16' if 'bfloat' in low else 'fp16' if 'half' in low else 'fp32')
+    if '_few' in variant:
+        parts.append('(few rows)')
+    elif 'fixup' in variant:
+        parts.append('(stream-k fixup)')
+    if '_moe' in variant:
+        return 'moe', 'moe ' + ' '.join(parts)
+    return 'gemm', ' '.join(parts)
 
 
 def _known_label(function):
@@ -324,7 +367,7 @@ def readable_name(symbol):
     function = _function(short)
     library = _library(symbol, short)
 
-    known = _known_label(function)
+    known = _known_label(function) or _ggml_mul_mat(symbol, function)
     if known is not None:
         category, label = known
     else:

@@ -8,7 +8,7 @@ Graphsignal is a GPU profiler for AI agents to autonomously optimize inference p
 * GPU probes: a vendorable C++ header to instrument code and kernels — by hand, or by an agent.
 * GPU telemetry via NVML (NVIDIA) and AMD SMI (ROCm): utilization, memory, power, temperature, clocks, throttling, NVLink/PCIe throughput, XID and ECC errors.
 * Process and host metrics: CPU time per thread (which thread is the bottleneck, and whether it waited for a core), context switches, page faults, cgroup CPU throttling, memory, command lines, runtimes.
-* Inference engine metrics imported from Prometheus endpoints (vLLM, SGLang, TensorRT-LLM).
+* Inference engine metrics imported from Prometheus endpoints (vLLM, SGLang, TensorRT-LLM, Ollama, llama.cpp).
 * Error capture from engine console output, including crashes and tracebacks.
 * Local `/signals` HTTP endpoint serving metric statistics, recent errors, and resources as JSON, and `/metrics` serving the metrics in Prometheus format.
 
@@ -57,6 +57,7 @@ Works with any command:
 ```bash
 graphsignal-run sglang serve --model-path <model> --port 8000
 graphsignal-run trtllm-serve <model> --port 8000
+graphsignal-run ollama serve
 graphsignal-run python my_app.py
 ```
 
@@ -72,9 +73,11 @@ Options (before the command):
 | `--dcgm-exporter URL` | Full URL of a node-local NVIDIA dcgm-exporter metrics endpoint (e.g. `http://<node-ip>:9400/metrics`). Imports its `DCGM_FI_PROF_*` profiling metrics (SM, tensor-pipe and DRAM activity, PCIe and NVLink rates) for this workload's GPUs. Off unless given; the profiler never looks for an exporter on its own. Use the exporter on the workload's own node, not a cluster Service, which can route to another node's exporter. |
 | `--rocm-kernel-trace {none\|all}` | Per-kernel tracing on ROCm (default: `none`). `all` times every kernel dispatch into `rocm_kernels_nanoseconds`. rocprofiler-sdk charges tens of microseconds per dispatch for it, so this is an investigation mode, not for production (see [Overhead](#overhead)). Also settable via `GRAPHSIGNAL_ROCM_KERNEL_TRACE`; the flag wins. |
 
-Engine notes: the SGLang launcher adds `--enable-metrics` so the Prometheus endpoint is available; the vLLM launcher removes `--disable-log-stats` for the same reason. Everything else on the command line is passed through unchanged.
+Engine notes: the SGLang launcher adds `--enable-metrics` so the Prometheus endpoint is available; the vLLM launcher removes `--disable-log-stats` for the same reason; for Ollama and llama.cpp's server (`llama-server` or `llama serve`) the environment variable `LLAMA_ARG_ENDPOINT_METRICS=1` does it. Everything else on the command line is passed through unchanged.
 
-For vLLM, SGLang and TensorRT-LLM the profiler also probes the engine's health endpoint every 5 seconds on its serving port, and reports startup, uptime and downtime. It uses an endpoint that does no inference: `/health` on vLLM and TensorRT-LLM, and `/ready` on SGLang, whose `/health` runs a one-token generation by default. SGLang releases without `/ready` (0.5.10 and earlier) get `/ping` instead, which only shows that the HTTP server is up. On vLLM each probe writes one access-log line; add `--disable-access-log-for-endpoints /health` to the vLLM command to silence them.
+For Ollama, profile the server (`ollama serve`), not `ollama run`, which is only a client. Each loaded model runs in a process of its own, so engine metrics carry `model_name`. Ollama ships its own CUDA runtime: install `cu12` when `nvidia-smi` shows a CUDA version below 13 or a GPU is older than Turing, `cu13` otherwise. Ollama reports no time to first token, inter-token latency or KV-cache usage. See the [Ollama guide](https://graphsignal.com/docs/integrations/ollama/) for running it as a systemd service or in Docker, and the [llama.cpp guide](https://graphsignal.com/docs/integrations/llamacpp/) for `llama-server` on its own.
+
+For these engines the profiler also probes the engine's health endpoint every 5 seconds on its serving port, and reports startup, uptime and downtime. It uses an endpoint that does no inference: `/health` on vLLM, TensorRT-LLM and `llama-server`, `/api/version` on Ollama, and `/ready` on SGLang, whose `/health` runs a one-token generation by default. SGLang releases without `/ready` (0.5.10 and earlier) get `/ping` instead, which only shows that the HTTP server is up. On vLLM each probe writes one access-log line; add `--disable-access-log-for-endpoints /health` to the vLLM command to silence them.
 
 
 ## Optimization loop
@@ -96,7 +99,7 @@ The response contains:
 
 The endpoint is what closes the loop: an AI agent launches the workload under `graphsignal-run`, polls `/signals` under load, reads which kernels, transfers, or synchronization dominate, changes flags or code, and measures again. [SKILL.md](SKILL.md) teaches an agent the payload semantics and how to interpret it; see the [AI Optimization guide](https://graphsignal.com/docs/guides/ai-optimization/) for the full workflow.
 
-Engines that capture their decode step into a CUDA graph — vLLM, SGLang, TensorRT-LLM, llama.cpp — replay one graph per token, so by default their decode time arrives as whole replays in `cuda_graphs_nanoseconds` and `cuda_kernels_nanoseconds` holds only the eager (prefill) kernels. When the loop needs a per-kernel ranking, relaunch with `--cuda-graph-trace node`: the same kernels then appear in `cuda_kernels_nanoseconds` by symbol, `cuda_graphs_nanoseconds` goes empty, and the `cuda_graph_trace_mode` gauge records which granularity produced the payload. It needs no elevated privileges — it is an investigation mode, not a deployment default (see Overhead).
+Engines that capture their decode step into a CUDA graph — vLLM, SGLang, TensorRT-LLM, Ollama, llama.cpp — replay one graph per token, so by default their decode time arrives as whole replays in `cuda_graphs_nanoseconds` and `cuda_kernels_nanoseconds` holds only the eager (prefill) kernels. When the loop needs a per-kernel ranking, relaunch with `--cuda-graph-trace node`: the same kernels then appear in `cuda_kernels_nanoseconds` by symbol, `cuda_graphs_nanoseconds` goes empty, and the `cuda_graph_trace_mode` gauge records which granularity produced the payload. It needs no elevated privileges — it is an investigation mode, not a deployment default (see Overhead).
 
 ## Prometheus metrics
 
@@ -128,7 +131,7 @@ graphsignal-top
 
 <img src="assets/graphsignal-top.png" alt="graphsignal-top: GPU utilization and memory, engine throughput and latency, GPU time breakdown, and kernels ranked by time for Qwen3-32B on two RTX PRO 6000s under SGLang" width="100%">
 
-Per GPU: utilization over time, memory, power, temperature, clocks, PCIe traffic, XID errors and throttling, all from the NVML (or AMD SMI) telemetry. The engine block comes from the scraped Prometheus metrics: running and waiting requests, KV-cache usage, token throughput over time, and TTFT / TPOT / end-to-end latency quantiles. Rates and the kernel ranking cover the last 5 seconds (`--window`). Kernels are named by a built-in taxonomy; the details view (`⏎`) shows the full mangled symbol, the totals since start, and the per-process split. `g`, `m` and `s` switch the table to CUDA graph replays, memory transfers and host synchronization; `t` shows the host side — every process's threads ranked by CPU time as a share of one core, so a scheduler loop pinned at 100% while the GPU idles is one keystroke away.
+Per GPU: utilization over time, memory, power, temperature, clocks, PCIe traffic, XID errors and throttling, all from the NVML (or AMD SMI) telemetry. The engine block comes from the scraped Prometheus metrics: running and waiting requests, KV-cache usage, token throughput over time, and TTFT / TPOT / end-to-end latency quantiles. For Ollama it lists the loaded models, each with its share on the GPU and its token rate. Rates and the kernel ranking cover the last 5 seconds (`--window`). Kernels are named by a built-in taxonomy; the details view (`⏎`) shows the full mangled symbol, the totals since start, and the per-process split. `g`, `m` and `s` switch the table to CUDA graph replays, memory transfers and host synchronization; `t` shows the host side — every process's threads ranked by CPU time as a share of one core, so a scheduler loop pinned at 100% while the GPU idles is one keystroke away.
 
 A workload on another machine is one flag away, provided its profiler was started with `--listen-host`:
 
@@ -223,7 +226,7 @@ graphsignal-run vllm serve <model> --port 8001
 
 Without the key, no profiling data is ever uploaded. With it, the profiler additionally uploads new signals once per second to `https://api.graphsignal.com/api/v1/ingest` (override the base with `GRAPHSIGNAL_API_BASE`). The local `/signals` endpoint works the same either way.
 
-Two optional variables say where a run belongs, which keeps runs apart when several environments or deployments report under one API key: `GRAPHSIGNAL_ENVIRONMENT_NAME` (e.g. `production`, `lab`) sets the `environment.name` tag, and `GRAPHSIGNAL_DEPLOYMENT_ID` sets the `deployment.id` tag. Give every instance of one deployment the same id and change it when the configuration changes. Neither tag exists unless its variable is set.
+The optional `GRAPHSIGNAL_DEPLOYMENT_ID` variable says which deployment a run is part of, which keeps runs apart when several deployments report under one API key; it sets the `deployment.id` tag. A test or lab environment gets a Project and API key of its own. Give every instance of one deployment the same id and change it when the configuration changes. Without the variable, an engine run (vLLM, SGLang, TensorRT-LLM, Ollama, llama.cpp) gets a default id built from the engine, the model, its flags, its environment variables and its version, such as `vllm-qwen3-8b-3f9a2c1e`; an empty variable turns the default off.
 
 Uploaded signals are read back with the same API key: `GET /api/v1/instances` lists the instances that have reported, and `GET /api/v1/signals?instance_id=<id>` returns an instance's signals snapshot in the same shape as the local `/signals` payload. See the [Signals API reference](https://graphsignal.com/docs/reference/signals-api/) for usage.
 

@@ -19,6 +19,9 @@ DEFAULT_SERVE_HOST = 'localhost'
 DEFAULT_METRICS_PATH = '/prometheus/metrics'
 # Not /health_generate, which runs a 1-token chat completion per call.
 HEALTH_PATH = '/health'
+# Names the engine in the default deployment id only: the watcher has no
+# TensorRT-LLM specifics.
+DEPLOYMENT_ENGINE = 'trtllm'
 
 
 class TrtllmLauncher(BaseLauncher):
@@ -54,6 +57,7 @@ class TrtllmLauncher(BaseLauncher):
                           health_path=HEALTH_PATH,
                           health_host=resolve_probe_host(
                               self.args, default=DEFAULT_SERVE_HOST),
+                          deployment_engine=DEPLOYMENT_ENGINE,
                           dcgm_exporter_url=self.dcgm_exporter_url,
                           listen_host=self.listen_host,
                           listen_port=self.listen_port)

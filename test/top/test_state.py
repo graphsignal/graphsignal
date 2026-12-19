@@ -185,6 +185,59 @@ class EngineTest(unittest.TestCase):
         self.assertIsNone(engine.prompt_tokens_per_s)
         self.assertAlmostEqual(engine.kv_cache_pct, 50.0)
 
+    def test_ollama_adds_up_its_models(self):
+        engine = state_after(range(10, 21), engine='ollama').engine()
+        self.assertEqual((engine.engine, engine.running, engine.waiting), ('ollama', 3, 0))
+        self.assertAlmostEqual(engine.gen_tokens_per_s, 117.0)
+        self.assertAlmostEqual(engine.prompt_tokens_per_s, 200.0)
+        # 25 cached and 100 processed prompt tokens per second, per model
+        self.assertAlmostEqual(engine.prefix_hit_pct, 20.0)
+        self.assertEqual((engine.latencies, engine.e2e.p50), (('e2e',), 2.2))
+        self.assertIsNone(engine.kv_cache_pct)
+        big, small = engine.models
+        self.assertEqual((big.name, big.running, big.context), ('qwen3:32b', 2, 8192))
+        self.assertAlmostEqual(big.gpu_fraction, 0.39)
+        self.assertAlmostEqual(big.gen_tokens_per_s, 41.0)
+        self.assertEqual((small.name, small.gpu_fraction), ('llama3.2:1b', 1.0))
+        self.assertAlmostEqual(small.gen_tokens_per_s, 76.0)
+
+    def test_llamacpp(self):
+        tags = {'process.pid': fx.ROOT_PID}
+        state = TopState(window=5.0)
+        for t in (10, 15):
+            ts = fx.START_NS + t * fx.NS
+            state.update(fx.build_payload(t, engine=None, extra_metrics=[
+                fx._metric('llamacpp:slot_steps', 'counter', {'total': 88 * t}, tags, ts),
+                fx._metric('llamacpp:tokens_predicted', 'counter', {'total': 0}, tags, ts)]))
+        engine = state.engine()
+        self.assertEqual((engine.engine, engine.latencies, engine.models), ('llamacpp', (), []))
+        self.assertAlmostEqual(engine.gen_tokens_per_s, 88.0)
+        self.assertIsNone(engine.prefix_hit_pct)  # a release without the cached-token counter
+
+    def _steps(self, t, totals, measured=None):
+        ts = fx.START_NS + int((measured or t) * fx.NS)
+        return fx.build_payload(t, engine=None, extra_metrics=[
+            fx._metric('ollama:slot_steps', 'counter', {'total': v},
+                       {'model_name': 'm', 'process.pid': pid}, ts)
+            for pid, v in totals.items()])
+
+    def test_model_process_that_comes_or_goes_is_no_drop(self):
+        state = TopState(window=2.0)
+        state.update(self._steps(10, {'1': 5000, '2': 100}))
+        # Process 1's series expired; 3 was just started.
+        state.update(self._steps(12, {'2': 200, '3': 50}))
+        self.assertAlmostEqual(state.engine().gen_tokens_per_s, 75.0)
+        self.assertAlmostEqual(state.engine().gen_history[-1], 75.0)
+
+    def test_rate_is_zero_once_every_model_is_unloaded(self):
+        state = TopState(window=2.0)
+        state.update(self._steps(10, {'1': 100}))
+        state.update(self._steps(11, {'1': 200}))
+        for t in range(12, 30):
+            state.update(self._steps(t, {'1': 200}, measured=11))
+        self.assertEqual(state.engine().gen_history[-1], 0.0)
+        self.assertEqual(state.engine().gen_tokens_per_s, 0.0)
+
     def test_no_engine(self):
         self.assertIsNone(state_after([1, 2], engine=None).engine())
 

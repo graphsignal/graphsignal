@@ -25,11 +25,20 @@ class SupervisorLaunchTest(unittest.TestCase):
         self.listen_socket = MagicMock(name='listen_socket')
         self.bind_patch = patch.object(
             supervisor, 'bind_listen_socket', return_value=self.listen_socket)
+        self.deployment_patch = patch.object(
+            supervisor.deployment, 'default_deployment_id',
+            side_effect=lambda engine, argv: f'{engine}-1234abcd' if engine else None)
+        self.env_patch = patch.dict(os.environ)
         self.shm_patch.start()
         self.start_watcher_m = self.watcher_patch.start()
         self.bind_m = self.bind_patch.start()
+        self.deployment_m = self.deployment_patch.start()
+        self.env_patch.start()
+        os.environ.pop('GRAPHSIGNAL_DEPLOYMENT_ID', None)
 
     def tearDown(self):
+        self.env_patch.stop()
+        self.deployment_patch.stop()
         self.bind_patch.stop()
         self.watcher_patch.stop()
         self.shm_patch.stop()
@@ -116,6 +125,7 @@ class SupervisorLaunchTest(unittest.TestCase):
             'metrics_port': 8000, 'metrics_path': '/m', 'metrics_host': 'h',
             'health_port': 8001, 'health_path': '/ready', 'health_host': 'hh',
             'engine': 'sglang',
+            'default_deployment_id': 'sglang-1234abcd',
             'dcgm_exporter_url': 'http://n:9400/metrics',
             'listen_host': '0.0.0.0', 'listen_port': 18400,
             'listen_socket': self.listen_socket})
@@ -125,6 +135,37 @@ class SupervisorLaunchTest(unittest.TestCase):
         # The log dir is derived from the same child pid the watcher targets.
         self.assertTrue(os.path.isdir(
             os.path.join(self.shm_base, f'graphsignal_log_{pid}')))
+
+    def test_default_deployment_id_from_the_engine(self):
+        with self.assertRaises(SystemExit):
+            launch_supervised(['/bin/sh', '-c', 'exit 0'], engine='vllm')
+        self.deployment_m.assert_called_once_with(
+            'vllm', ['/bin/sh', '-c', 'exit 0'])
+        self.assertEqual(self.start_watcher_m.call_args[1]['default_deployment_id'],
+                         'vllm-1234abcd')
+
+    def test_deployment_engine_names_the_default_alone(self):
+        with self.assertRaises(SystemExit):
+            launch_supervised(['/bin/sh', '-c', 'exit 0'],
+                              deployment_engine='trtllm')
+        kwargs = self.start_watcher_m.call_args[1]
+        self.assertIsNone(kwargs['engine'])
+        self.assertEqual(kwargs['default_deployment_id'], 'trtllm-1234abcd')
+
+    def test_no_default_deployment_id_without_an_engine(self):
+        with self.assertRaises(SystemExit):
+            launch_supervised(['/bin/sh', '-c', 'exit 0'])
+        self.assertIsNone(self.start_watcher_m.call_args[1]['default_deployment_id'])
+
+    def test_explicit_deployment_id_leaves_nothing_to_compute(self):
+        for value in ('qwen-0007', ''):
+            self.start_watcher_m.reset_mock()
+            os.environ['GRAPHSIGNAL_DEPLOYMENT_ID'] = value
+            with self.assertRaises(SystemExit):
+                launch_supervised(['/bin/sh', '-c', 'exit 0'], engine='vllm')
+            self.deployment_m.assert_not_called()
+            self.assertIsNone(
+                self.start_watcher_m.call_args[1]['default_deployment_id'])
 
     def test_listen_address_defaults_and_env(self):
         with patch.dict(os.environ, {}, clear=False):

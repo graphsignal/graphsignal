@@ -8,6 +8,11 @@ MAX_TAG_KEY_LEN = 50
 MAX_TAG_VALUE_LEN = 250
 MAX_ATTRIBUTE_VALUE_LEN = 2500
 
+# A long-running server that starts a process per model load would otherwise add
+# one resource per load for as long as it runs. Over the cap, the process seen
+# longest ago goes first.
+MAX_RESOURCES = 1000
+
 # Kinds whose attribute values are stored whole. The engine resource carries
 # the engine's effective configuration as one JSON payload, and a cut would
 # leave JSON that no longer parses. Tags stay capped: they are the resource's
@@ -53,6 +58,8 @@ class ResourceStore:
 
         with self._lock:
             existing = self._resources.get(resource_key)
+            if existing is None and len(self._resources) >= MAX_RESOURCES:
+                self._evict_process()
             if existing is not None:
                 first_seen_ts = min(existing['first_seen_ts'], first_seen_ts)
                 last_seen_ts = max(existing['last_seen_ts'], last_seen_ts)
@@ -63,6 +70,13 @@ class ResourceStore:
                 'first_seen_ts': first_seen_ts,
                 'last_seen_ts': last_seen_ts,
             }
+
+    def _evict_process(self):
+        processes = [(resource['last_seen_ts'], i, key)
+                     for i, (key, resource) in enumerate(self._resources.items())
+                     if resource['kind'] == 'process']
+        if processes:
+            del self._resources[min(processes)[2]]
 
     def export(self):
         """Snapshot of all resources; never resets the store."""

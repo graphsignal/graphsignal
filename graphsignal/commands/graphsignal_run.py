@@ -5,6 +5,8 @@ import sys
 from graphsignal.launchers.vllm_launcher import VllmLauncher
 from graphsignal.launchers.sglang_launcher import SglangLauncher
 from graphsignal.launchers.trtllm_launcher import TrtllmLauncher
+from graphsignal.launchers.ollama_launcher import OllamaLauncher
+from graphsignal.launchers.llama_server_launcher import LlamaServerLauncher
 from graphsignal.launchers.fallback_launcher import FallbackLauncher
 
 log = logging.getLogger(__name__)
@@ -65,6 +67,9 @@ Example:
   graphsignal-run vllm serve facebook/opt-125m --port 8001
   graphsignal-run sglang serve --model-path <model>
   graphsignal-run --metrics-port 8000 trtllm-serve <model> --port 8000
+  graphsignal-run ollama serve
+  graphsignal-run llama-server -m model.gguf
+  graphsignal-run llama serve -m model.gguf
   graphsignal-run python myapp.py
   graphsignal-run app.py
 """
@@ -242,6 +247,8 @@ def main():
         VllmLauncher(target_args, **launcher_kwargs),
         SglangLauncher(target_args, **launcher_kwargs),
         TrtllmLauncher(target_args, **launcher_kwargs),
+        OllamaLauncher(target_args, **launcher_kwargs),
+        LlamaServerLauncher(target_args, **launcher_kwargs),
         FallbackLauncher(target_args, **launcher_kwargs),
     ]
 

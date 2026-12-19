@@ -62,6 +62,10 @@ GPU_TIME_PROFILES = {
 # arrive. Together they are the stretch of timeline those records cover.
 DEVICE_BUSY = 'cuda_device_busy_nanoseconds'
 DEVICE_IDLE_GAPS = 'cuda_device_idle_gap_nanoseconds'
+# A counter whose source has not been read for this long is no longer served:
+# Ollama unloaded the model, or the engine is gone. Its rate is then zero, not
+# the last one seen.
+COUNTER_STALE_S = 10.0
 
 
 def _tag_key(tags):
@@ -122,6 +126,20 @@ class Snapshot:
             # The family is there; a series not created yet counts as zero.
             return sum(values)
         return sum(values) if values else None
+
+    def counter_increase(self, name, before, tag=None, value=None):
+        """Increase since the snapshot `before`, summed over the family's
+        series (those with `tag` = `value`, when given). Taken per series: one
+        that has expired since is no decrease, and one that is new, like a
+        model Ollama has just loaded, counts from zero. None when either
+        snapshot lacks the family."""
+        if self.counter_sum(name) is None or before.counter_sum(name) is None:
+            return None
+        totals = {_tag_key(r.get('tags')): r['stats'].get('total') or 0
+                  for r in before._counter_records(name)}
+        return sum(max(0, (r['stats'].get('total') or 0) - totals.get(_tag_key(r.get('tags')), 0))
+                   for r in self._counter_records(name)
+                   if tag is None or (r.get('tags') or {}).get(tag) == value)
 
     def counter_updated(self, name):
         """Newest `updated_ns` among a counter's records: when the source
@@ -228,6 +246,21 @@ class HistogramView:
 
 
 @dataclass
+class ModelView:
+    """A model Ollama holds in memory."""
+    name: str
+    size: float
+    vram: Optional[float] = None
+    context: Optional[float] = None
+    running: Optional[float] = None
+    gen_tokens_per_s: Optional[float] = None
+
+    @property
+    def gpu_fraction(self):
+        return min(1.0, self.vram / self.size) if self.vram is not None and self.size else None
+
+
+@dataclass
 class EngineView:
     engine: str
     running: Optional[float] = None
@@ -241,6 +274,8 @@ class EngineView:
     ttft: HistogramView = field(default_factory=HistogramView)
     tpot: HistogramView = field(default_factory=HistogramView)
     e2e: HistogramView = field(default_factory=HistogramView)
+    latencies: Tuple[str, ...] = ('ttft', 'tpot', 'e2e')   # those the engine measures
+    models: List[ModelView] = field(default_factory=list)
 
 
 @dataclass
@@ -368,9 +403,8 @@ class TopState:
             if name is None and field_name == 'gen_tokens' and table.get('gen_tps_gauge'):
                 return self._first_gauge(snap, table['gen_tps_gauge'])
             return None
-        now = snap.counter_sum(name)
-        before = prev.counter_sum(name)
-        if now is None or before is None:
+        increase = snap.counter_increase(name, prev)
+        if increase is None:
             return None
         # Rate over the source's own measurement interval. A scraped counter
         # advances only when the engine is scraped, so a poll that saw no new
@@ -380,6 +414,8 @@ class TopState:
         updated_before = prev.counter_updated(name)
         if updated_now and updated_before:
             if updated_now == updated_before:
+                if snap.ts - updated_now / NS_PER_S > COUNTER_STALE_S:
+                    return 0.0
                 history = self._series.get(self._series_key(field_name))
                 return history[-1] if history else None
             dt = (updated_now - updated_before) / NS_PER_S
@@ -387,7 +423,7 @@ class TopState:
             dt = snap.ts - prev.ts
         if dt <= 0:
             return None
-        return max(0.0, (now - before) / dt)
+        return increase / dt
 
     @staticmethod
     def _series_key(field_name):
@@ -418,20 +454,19 @@ class TopState:
         name = self._first_present(snap, names, COUNTER)
         if name is None:
             return None
-        now = snap.counter_sum(name)
         if cumulative:
-            return now
+            return snap.counter_sum(name)
         if self.base is None or not self.dt:
             return None
-        before = self.base.counter_sum(name)
-        if now is None or before is None:
-            return None
-        dt = self.dt
-        updated_now = snap.counter_updated(name)
+        increase = snap.counter_increase(name, self.base)
+        return None if increase is None else increase / self._counter_dt(name)
+
+    def _counter_dt(self, name):
+        updated_now = self.latest.counter_updated(name)
         updated_before = self.base.counter_updated(name)
         if updated_now and updated_before and updated_now > updated_before:
-            dt = (updated_now - updated_before) / NS_PER_S
-        return max(0.0, (now - before) / dt)
+            return (updated_now - updated_before) / NS_PER_S
+        return self.dt
 
     def _histogram_view(self, names, cumulative=False):
         snap = self.latest
@@ -596,11 +631,11 @@ class TopState:
         if hit is not None:
             view.prefix_hit_pct = hit * 100.0 if hit <= 1.0 else hit
         elif table.get('prefix_hit_counters'):
-            hits_name, queries_name = table['prefix_hit_counters']
+            hits_name, lookup_names = table['prefix_hit_counters']
             hits = self._counter_rate([hits_name], cumulative)
-            queries = self._counter_rate([queries_name], cumulative)
-            if hits is not None and queries:
-                view.prefix_hit_pct = hits / queries * 100.0
+            lookups = [self._counter_rate([name], cumulative) for name in lookup_names]
+            if hits is not None and None not in lookups and sum(lookups) > 0:
+                view.prefix_hit_pct = hits / sum(lookups) * 100.0
         view.prompt_tokens_per_s = self._counter_rate(table['prompt_tokens'], cumulative)
         view.gen_tokens_per_s = self._counter_rate(table['gen_tokens'], cumulative)
         if view.gen_tokens_per_s is None and not cumulative and table.get('gen_tps_gauge'):
@@ -610,7 +645,35 @@ class TopState:
         view.ttft = self._histogram_view(table['ttft'], cumulative)
         view.tpot = self._histogram_view(table['tpot'], cumulative)
         view.e2e = self._histogram_view(table['e2e'], cumulative)
+        view.latencies = tuple(key for key in ('ttft', 'tpot', 'e2e') if table[key])
+        if not cumulative:
+            view.models = self._models(table)
         return view
+
+    def _models(self, table):
+        """The loaded models, largest first."""
+        if not table.get('model_size'):
+            return []
+        snap = self.latest
+        vram = snap.gauge_by_tag(table['model_vram'], 'model_name')
+        context = snap.gauge_by_tag(table['model_context'], 'model_name')
+        running = {}
+        for r in snap.records(table['running'][0], GAUGE):
+            name = (r.get('tags') or {}).get('model_name')
+            running[name] = running.get(name, 0) + (r['stats'].get('value') or 0)
+        tokens = self._first_present(snap, table['gen_tokens'], COUNTER)
+        views = []
+        for name, size in snap.gauge_by_tag(table['model_size'], 'model_name').items():
+            if not size:
+                continue
+            view = ModelView(name=name, size=size, vram=vram.get(name),
+                             context=context.get(name), running=running.get(name))
+            if tokens is not None and self.base is not None and self.dt:
+                increase = snap.counter_increase(tokens, self.base, 'model_name', name)
+                if increase is not None:
+                    view.gen_tokens_per_s = increase / self._counter_dt(tokens)
+            views.append(view)
+        return sorted(views, key=lambda v: (-v.size, v.name))
 
     def _profile_delta(self, name):
         """{frame: (value delta, samples delta)}, per-process map, and the

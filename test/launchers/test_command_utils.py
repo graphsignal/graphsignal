@@ -167,6 +167,15 @@ class StartWatcherTest(unittest.TestCase):
         self.assertEqual(
             cmd[5:], ['--health-port', '30000', '--engine', 'sglang'])
 
+    def test_spawn_args_with_default_deployment_id(self):
+        with patch.object(subprocess, 'Popen', return_value=MagicMock()) as popen_m:
+            start_watcher(54321, engine='vllm',
+                          default_deployment_id='vllm-qwen3-8b-3f9a2c1e')
+        cmd = popen_m.call_args[0][0]
+        self.assertEqual(
+            cmd[5:], ['--engine', 'vllm',
+                      '--default-deployment-id', 'vllm-qwen3-8b-3f9a2c1e'])
+
     def test_spawn_args_with_dcgm_exporter(self):
         with patch.object(subprocess, 'Popen', return_value=MagicMock()) as popen_m:
             start_watcher(54321, dcgm_exporter_url='http://10.0.0.7:9400/metrics')

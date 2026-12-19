@@ -16,7 +16,7 @@ Usage:
                     [--metrics-host HOST]
                     [--health-port PORT] [--health-path PATH]
                     [--health-host HOST]
-                    [--engine NAME]
+                    [--engine NAME] [--default-deployment-id ID]
                     [--dcgm-exporter URL]
                     [--listen-host HOST] [--listen-port PORT]
                     [--listen-fd FD]
@@ -49,6 +49,9 @@ def main():
                         help='Inference engine (vllm, sglang): its version and '
                              'configuration are read from the health probe\'s '
                              'host and port and recorded as the engine resource')
+    parser.add_argument('--default-deployment-id', type=str, default=None,
+                        help='deployment.id tag to use when '
+                             'GRAPHSIGNAL_DEPLOYMENT_ID is not set')
     parser.add_argument('--dcgm-exporter', type=str, default=None,
                         help='dcgm-exporter metrics URL to import DCGM '
                              'profiling metrics from')
@@ -75,6 +78,7 @@ def main():
             health_path=args.health_path,
             health_host=args.health_host,
             engine=args.engine,
+            default_deployment_id=args.default_deployment_id,
             dcgm_exporter_url=args.dcgm_exporter,
             listen_host=args.listen_host,
             listen_port=args.listen_port,

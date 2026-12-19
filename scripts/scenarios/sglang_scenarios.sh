@@ -1,6 +1,6 @@
 #!/bin/bash
 # Engine-level scenarios: run SGLang under graphsignal-run (or bare, or under
-# rocprofv3), drive it with sglang.bench_serving, and report whether the
+# rocprofv3), drive it with SGLang's serving benchmark, and report whether the
 # workload survived, what it served, and what /signals held afterwards.
 #
 # Usage (on the GPU machine, inside the engine's environment):
@@ -56,6 +56,18 @@ kill_sglang() {
   sleep 6
 }
 
+# SGLang 1.0 moved sglang.bench_serving to sglang.benchmark.serving.
+BENCH_MODULE=$(python3 -c 'import importlib.util as u; print("sglang.bench_serving" if u.find_spec("sglang.bench_serving") else "sglang.benchmark.serving")')
+
+# SGLang 1.0 replaced --disable-cuda-graph with one flag per phase.
+no_graph_flags() {
+  if python3 -m sglang.launch_server --help 2>/dev/null | grep -q -- --disable-decode-cuda-graph; then
+    echo "--disable-decode-cuda-graph --disable-prefill-cuda-graph"
+  else
+    echo "--disable-cuda-graph"
+  fi
+}
+
 run_scenario() {
   local name=$1; shift
   local log="$OUT_DIR/server_$name.log"
@@ -73,10 +85,11 @@ run_scenario() {
   fi
   echo "$name: server up after $((i*5))s"
   sleep 20
-  timeout 600 python3 -m sglang.bench_serving --backend sglang --host 127.0.0.1 --port "$PORT" \
+  timeout 600 python3 -m "$BENCH_MODULE" --backend sglang --host 127.0.0.1 --port "$PORT" \
     --dataset-name random --random-input-len "$INPUT_LEN" --random-output-len "$OUTPUT_LEN" \
     --num-prompts "$NUM_PROMPTS" --max-concurrency "$CONCURRENCY" > "$OUT_DIR/bench_$name.log" 2>&1
-  grep -E "Successful requests|Request throughput|Mean ITL" "$OUT_DIR/bench_$name.log"
+  grep -E "Successful requests|Request throughput|Mean ITL" "$OUT_DIR/bench_$name.log" \
+    || { echo "$name: no benchmark summary; last lines:"; tail -5 "$OUT_DIR/bench_$name.log"; }
   echo "$name: crash markers: $(grep -c -E 'Segfault encountered|crashed with exit code|terminated by signal 11' "$log")"
   if curl -s -m 10 "http://127.0.0.1:$PORT/health" >/dev/null 2>&1; then
     echo "$name: ALIVE after bench"
@@ -96,7 +109,7 @@ for name in "$@"; do
     baseline)     run_scenario baseline python3 -m sglang.launch_server $SGL_ARGS ;;
     prof)         run_scenario prof graphsignal-run python3 -m sglang.launch_server $SGL_ARGS ;;
     prof_kernels) run_scenario prof_kernels graphsignal-run --rocm-kernel-trace all python3 -m sglang.launch_server $SGL_ARGS ;;
-    prof_nograph) run_scenario prof_nograph graphsignal-run python3 -m sglang.launch_server $SGL_ARGS --disable-cuda-graph ;;
+    prof_nograph) run_scenario prof_nograph graphsignal-run python3 -m sglang.launch_server $SGL_ARGS $(no_graph_flags) ;;
     rocprofv3)    mkdir -p "$OUT_DIR/rocprofv3"; run_scenario rocprofv3 rocprofv3 --kernel-trace --output-format csv -d "$OUT_DIR/rocprofv3" -- python3 -m sglang.launch_server $SGL_ARGS ;;
     *) echo "unknown scenario: $name (baseline|prof|prof_kernels|prof_nograph|rocprofv3)" ;;
   esac

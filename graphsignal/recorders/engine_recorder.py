@@ -6,15 +6,17 @@ import threading
 import time
 import urllib.error
 import urllib.request
-from typing import Callable, Dict, List, Optional, Tuple
+from typing import Callable, Dict, FrozenSet, List, Optional, Tuple
 
 import graphsignal
 import graphsignal.watcher
 from graphsignal.recorders.base_recorder import BaseRecorder
 from graphsignal.recorders.engine_specs import engine_spec
+from graphsignal.recorders.llama_server_recorder import (
+    SCRAPE_MAX_DELAY_SEC, LlamaServerMetrics)
 from graphsignal.recorders.prometheus_scraper import (
-    PrometheusScraper, build_metrics_endpoint, buckets_to_bins,
-    format_metrics_host, is_finite_number, iter_metric_groups,
+    MAX_DETECT_DELAY_SEC, PrometheusScraper, build_metrics_endpoint,
+    emit_metric_groups, format_metrics_host, iter_metric_groups,
     normalize_metrics_path)
 from graphsignal.recorders.log_recorder import console_segment_paths
 from graphsignal.recorders.shm_files import read_regular_file
@@ -147,6 +149,8 @@ def build_engine_resource(
         engine_name: Optional[str], info,
         config_info: Optional[Dict[str, Dict[str, str]]] = None,
         startup_config: Optional[Dict[str, object]] = None,
+        info_keys: Optional[FrozenSet[str]] = None,
+        version_key: str = 'version',
 ) -> Optional[Tuple[Dict[str, str], Dict[str, str]]]:
     """The engine resource's (tags, attributes) from the engine's info answer,
     or None when the answer is not a JSON object.
@@ -155,7 +159,8 @@ def build_engine_resource(
     added to the configuration under that name. The names carry the engine's
     metric prefix (`vllm:`), so they cannot collide with the info answer's keys.
     `startup_config`, the parsed start-up line, is added under
-    `STARTUP_CONFIG_KEY`.
+    `STARTUP_CONFIG_KEY`. `info_keys`, when given, are the only keys of the
+    answer to keep, and `version_key` is the one that holds the version.
 
     The name and version are tags, beside the run's own (`instance.id`), so
     the resource's identity is the instance and its engine: a restart on new
@@ -164,7 +169,9 @@ def build_engine_resource(
     """
     if not isinstance(info, dict):
         return None
-    config = {key: item for key, item in info.items() if key not in _VOLATILE_INFO_KEYS}
+    config = {key: item for key, item in info.items()
+              if key not in _VOLATILE_INFO_KEYS
+              and (info_keys is None or key in info_keys)}
     for name, labels in (config_info or {}).items():
         config[name] = dict(labels)
     if startup_config is not None:
@@ -174,7 +181,7 @@ def build_engine_resource(
     tags = {}
     if engine_name:
         tags['engine.name'] = engine_name
-    version = config.get('version')
+    version = config.get(version_key)
     if isinstance(version, str) and version:
         tags['engine.version'] = version
     return tags, {'engine.config': payload}
@@ -282,10 +289,16 @@ class EngineRecorder(BaseRecorder):
                  engine_config_info_wait_sec: float = ENGINE_CONFIG_INFO_WAIT_SEC,
                  clock_ns: Callable[[], int] = time.monotonic_ns):
         super().__init__(root_pid=root_pid, pid=pid, args=args)
+        self._llama_server_metrics: Optional[LlamaServerMetrics] = None
+        if engine == 'llamacpp':
+            self._llama_server_metrics = LlamaServerMetrics('llamacpp')
         self._scraper: Optional[PrometheusScraper] = None
         if metrics_port is not None:
-            self._scraper = PrometheusScraper(build_metrics_endpoint(
-                metrics_port, metrics_path=metrics_path, metrics_host=metrics_host))
+            self._scraper = PrometheusScraper(
+                build_metrics_endpoint(metrics_port, metrics_path=metrics_path,
+                                       metrics_host=metrics_host),
+                max_delay=(SCRAPE_MAX_DELAY_SEC if self._llama_server_metrics
+                           else MAX_DETECT_DELAY_SEC))
 
         # `health_path` may list fallbacks, comma-separated: a 404 (the
         # engine's release has no such route) moves the probe to the next
@@ -323,6 +336,10 @@ class EngineRecorder(BaseRecorder):
         self._config_info_scraped = False
         # Only the health thread touches these.
         self._config_line_marker = spec.config_line_marker if spec else None
+        self._config_line_parser = (
+            spec.config_line_parser if spec else None) or parse_config_line
+        self._engine_info_keys = spec.info_keys if spec else None
+        self._engine_version_key = spec.version_key if spec else 'version'
         self._config_line_offsets: Dict[str, int] = {}
         self._startup_config: Optional[Dict[str, object]] = None
 
@@ -413,7 +430,8 @@ class EngineRecorder(BaseRecorder):
                     config_info = dict(self._config_info)
                 self._engine_resource = build_engine_resource(
                     self._engine_name, self._engine_info, config_info,
-                    self._startup_config)
+                    self._startup_config, info_keys=self._engine_info_keys,
+                    version_key=self._engine_version_key)
             elif now_ns < self._engine_resource_due_ns:
                 return
             self._engine_resource_due_ns = now_ns + self._engine_info_refresh_ns
@@ -439,7 +457,8 @@ class EngineRecorder(BaseRecorder):
         """The parsed console line that the marker marks, or None while it has
         not been printed. Reads only what earlier scans have not."""
         marker = self._config_line_marker
-        needle = marker.encode('utf-8')
+        # As it stands inside a JSON string, where its quotes are escaped.
+        needle = json.dumps(marker, ensure_ascii=False)[1:-1].encode('utf-8')
         for path in console_segment_paths(self.pid):
             offset = self._config_line_offsets.get(path, 0)
             data = read_regular_file(path, CONFIG_LINE_SCAN_BYTES, offset)
@@ -458,7 +477,7 @@ class EngineRecorder(BaseRecorder):
                 except (ValueError, AttributeError):
                     continue
                 if isinstance(line, str) and marker in line:
-                    return parse_config_line(line.split(marker, 1)[1])
+                    return self._config_line_parser(line.split(marker, 1)[1])
         return None
 
     def _fetch_engine_info(self) -> Optional[dict]:
@@ -548,45 +567,15 @@ class EngineRecorder(BaseRecorder):
             logger.error('Failed to record engine health counters', exc_info=True)
 
     def _parse_and_emit(self, body: str) -> None:
-        # Scraped values pass through as-is: gauges and counters as the raw
-        # cumulative values, histogram and summary families as one histogram
-        # each — exact `_count`/`_sum`, plus `le` buckets converted to
-        # non-cumulative bins where the family has them.
-        watcher = graphsignal.watcher.watcher()
-        now_ns = time.time_ns()
-
-        for group in iter_metric_groups(body):
-            name = group.name
-            samples = group.samples
-            tags = group.tags
-
-            if group.type == 'gauge':
-                s = samples.get(name)
-                if s is not None and is_finite_number(s.value):
-                    watcher.set_gauge(name=name, tags=tags, value=s.value, measurement_ts=now_ns)
-                if name.endswith(CONFIG_INFO_SUFFIX):
-                    # Labels as the engine sent them, before any tag cap.
-                    # A data-parallel engine sends one series per engine,
-                    # alike but for its index: the first is kept.
-                    with self._config_info_lock:
-                        self._config_info.setdefault(name, dict(tags))
-
-            elif group.type == 'counter':
-                s = samples.get(f'{name}_total') or samples.get(name)
-                if s is not None and is_finite_number(s.value):
-                    watcher.set_counter(name=name, tags=tags, total=s.value, measurement_ts=now_ns)
-
-            elif group.type in ('histogram', 'summary'):
-                # Both families land as ONE histogram. A Prometheus summary
-                # has _count/_sum and quantiles we do not keep, so it
-                # arrives with no bins; a histogram adds its `le` buckets on
-                # top of the same totals. One name, one type, whichever the
-                # engine happens to expose.
-                c = samples.get(f'{name}_count')
-                su = samples.get(f'{name}_sum')
-                if c is not None and su is not None and is_finite_number(c.value) and is_finite_number(su.value):
-                    bins, counts = buckets_to_bins(group.buckets)
-                    watcher.set_histogram(name=name, tags=tags,
-                                          bins=bins, counts=counts,
-                                          count=int(c.value), sum_val=su.value,
-                                          measurement_ts=now_ns)
+        if self._llama_server_metrics is not None:
+            groups = self._llama_server_metrics.emit(body)
+        else:
+            groups = list(iter_metric_groups(body))
+            emit_metric_groups(groups, time.time_ns())
+        for group in groups:
+            if group.type == 'gauge' and group.name.endswith(CONFIG_INFO_SUFFIX):
+                # Labels as the engine sent them, before any tag cap. A
+                # data-parallel engine sends one series per engine, alike but
+                # for its index: the first is kept.
+                with self._config_info_lock:
+                    self._config_info.setdefault(group.name, dict(group.tags))

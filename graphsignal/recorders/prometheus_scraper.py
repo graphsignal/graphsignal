@@ -1,11 +1,12 @@
 """Shared Prometheus scraping: endpoint building, fetch with detect-and-backoff,
 and the family walk. Recorders that read a Prometheus endpoint (the engine's
-own, dcgm-exporter) build on this and keep only their emit policy."""
+own, dcgm-exporter) build on this; `emit_metric_groups` is the engines' emit
+policy."""
 
 import logging
 import math
 import time
-from typing import Callable, Dict, Iterator, List, NamedTuple, Optional, Tuple
+from typing import Callable, Dict, FrozenSet, Iterable, Iterator, List, NamedTuple, Optional, Tuple
 
 try:
     from prometheus_client.parser import text_string_to_metric_families
@@ -19,6 +20,8 @@ try:
     HTTP_AVAILABLE = True
 except ImportError:
     HTTP_AVAILABLE = False
+
+import graphsignal.watcher
 
 logger = logging.getLogger('graphsignal')
 
@@ -63,18 +66,20 @@ class PrometheusScraper:
 
     The first attempt waits `INITIAL_DETECT_DELAY_SEC` (the server may not be
     listening yet right after launch). Until a body that looks like Prometheus
-    text has been seen, failures back off exponentially up to
-    `MAX_DETECT_DELAY_SEC`. Once verified, the endpoint is fetched at most
+    text has been seen, failures back off exponentially up to `max_delay`.
+    Once verified, the endpoint is fetched at most
     every `interval` seconds (0 = on every call); a failure drops it back to
     unverified and into backoff.
     """
 
     def __init__(self, endpoint: str, timeout: float = DEFAULT_TIMEOUT_SEC,
                  interval: float = 0.0,
+                 max_delay: float = MAX_DETECT_DELAY_SEC,
                  clock: Callable[[], float] = time.time):
         self._endpoint = endpoint
         self._timeout = timeout
         self._interval = interval
+        self._max_delay = max_delay
         self._clock = clock
         self._verified = False
         self._next_attempt_ts = 0.0
@@ -121,7 +126,7 @@ class PrometheusScraper:
         return body
 
     def _back_off(self, now: float) -> None:
-        self._detect_delay_sec = min(self._detect_delay_sec * 2, MAX_DETECT_DELAY_SEC)
+        self._detect_delay_sec = min(self._detect_delay_sec * 2, self._max_delay)
         self._next_attempt_ts = now + self._detect_delay_sec
 
     def _fetch(self, url: str) -> str:
@@ -171,6 +176,51 @@ def iter_metric_groups(body: str) -> Iterator[MetricGroup]:
             yield MetricGroup(name=name, type=family.type, tags=dict(group_key),
                               samples=sample_map,
                               buckets=bucket_groups.get(group_key))
+
+
+def emit_metric_groups(groups: Iterable[MetricGroup], measurement_ts: int,
+                       extra_tags: Optional[Dict[str, str]] = None,
+                       skip: FrozenSet[str] = frozenset()) -> None:
+    """Records an engine's metrics under their own names, except those in
+    `skip`, with `extra_tags` added to every series.
+
+    Values pass through as they are: gauges and counters as the raw cumulative
+    values, histogram and summary families as one histogram each — exact
+    `_count`/`_sum`, plus `le` buckets converted to non-cumulative bins where
+    the family has them."""
+    watcher = graphsignal.watcher.watcher()
+    for group in groups:
+        name = group.name
+        if name in skip:
+            continue
+        samples = group.samples
+        tags = {**group.tags, **extra_tags} if extra_tags else group.tags
+
+        if group.type == 'gauge':
+            s = samples.get(name)
+            if s is not None and is_finite_number(s.value):
+                watcher.set_gauge(name=name, tags=tags, value=s.value,
+                                  measurement_ts=measurement_ts)
+
+        elif group.type == 'counter':
+            s = samples.get(f'{name}_total') or samples.get(name)
+            if s is not None and is_finite_number(s.value):
+                watcher.set_counter(name=name, tags=tags, total=s.value,
+                                    measurement_ts=measurement_ts)
+
+        elif group.type in ('histogram', 'summary'):
+            # Both families land as ONE histogram. A Prometheus summary has
+            # _count/_sum and quantiles we do not keep, so it arrives with no
+            # bins; a histogram adds its `le` buckets on top of the same
+            # totals. One name, one type, whichever the engine exposes.
+            c = samples.get(f'{name}_count')
+            su = samples.get(f'{name}_sum')
+            if c is not None and su is not None and is_finite_number(c.value) and is_finite_number(su.value):
+                bins, counts = buckets_to_bins(group.buckets)
+                watcher.set_histogram(name=name, tags=tags,
+                                      bins=bins, counts=counts,
+                                      count=int(c.value), sum_val=su.value,
+                                      measurement_ts=measurement_ts)
 
 
 def buckets_to_bins(buckets):

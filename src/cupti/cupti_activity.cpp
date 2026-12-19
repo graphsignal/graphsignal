@@ -428,6 +428,22 @@ static const std::string& graph_frame_name(uint32_t graph_id) {
 // is a static atomic, safe to read post-destruction.
 constexpr uint32_t kFlushPeriodMs = 1000;
 
+// A default flush hands over buffers only up to the first record that is not
+// complete. CUPTI 12 leaves some records incomplete for good when tracing
+// graphs at GRAPH granularity (seen with CUPTI 12.8 and 12.9 on a 595 driver,
+// llama.cpp; not with CUPTI 13): from then on nothing is delivered, while
+// CUPTI goes on requesting a buffer for every 128 KB of records. So when
+// buffers have been requested but none completed for this many flushes, the
+// next one is forced; it returns everything, and bufferCompleted skips the
+// incomplete records. The first wait is long enough not to cut a long-running
+// kernel short; once a forced flush has proved necessary, later ones come
+// sooner.
+constexpr int kStalledFlushesFirst = 5;
+constexpr int kStalledFlushesAfter = 2;
+
+static std::atomic<uint64_t> g_buffers_requested{0};
+static std::atomic<uint64_t> g_buffers_completed{0};
+
 struct FlushState {
   std::mutex mu;
   std::condition_variable cv;
@@ -440,6 +456,10 @@ struct FlushState {
 static FlushState* g_flush = nullptr;  // leaked
 
 static void flush_loop(FlushState* st) {
+  uint64_t last_completed = g_buffers_completed.load(std::memory_order_relaxed);
+  uint64_t requested_then = g_buffers_requested.load(std::memory_order_relaxed);
+  int stalled = 0;
+  int patience = kStalledFlushesFirst;
   for (;;) {
     {
       std::unique_lock<std::mutex> lk(st->mu);
@@ -448,8 +468,20 @@ static void flush_loop(FlushState* st) {
     }
     if (!g_running.load(std::memory_order_relaxed)) return;
     st->in_flush.store(true, std::memory_order_relaxed);
-    cuptiActivityFlushAll(0);
+    const bool force = stalled >= patience;
+    cuptiActivityFlushAll(force ? CUPTI_ACTIVITY_FLAG_FLUSH_FORCED : 0);
     st->in_flush.store(false, std::memory_order_relaxed);
+
+    const uint64_t completed = g_buffers_completed.load(std::memory_order_relaxed);
+    const uint64_t requested = g_buffers_requested.load(std::memory_order_relaxed);
+    if (completed != last_completed) {
+      if (force) patience = kStalledFlushesAfter;
+      last_completed = completed;
+      requested_then = requested;
+      stalled = 0;
+    } else if (requested != requested_then) {
+      stalled = force ? 0 : stalled + 1;
+    }
   }
 }
 
@@ -727,6 +759,7 @@ static void CUPTIAPI bufferRequested(uint8_t** buffer, size_t* size, size_t* max
 
     *buffer = p;
     *size = kBufferSize;
+    g_buffers_requested.fetch_add(1, std::memory_order_relaxed);
   } catch (...) {
     // Never let an exception cross the CUPTI C callback boundary.
     *buffer = nullptr;
@@ -742,6 +775,7 @@ static void CUPTIAPI bufferCompleted(CUcontext ctx, uint32_t streamId, uint8_t* 
     std::free(buffer);
     return;
   }
+  g_buffers_completed.fetch_add(1, std::memory_order_relaxed);
 
   try {
   if (validSize > 0) {

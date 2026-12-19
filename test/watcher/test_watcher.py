@@ -44,47 +44,64 @@ class WatcherConfigureTest(unittest.TestCase):
         watcher = self._configure(tags={'instance.id': 'my-instance-1'})
         self.assertEqual(watcher.get_tag('instance.id'), 'my-instance-1')
 
-    def test_environment_and_deployment_tags_absent_by_default(self):
-        watcher = self._configure()
-        self.assertNotIn('environment.name', watcher.tags())
-        self.assertNotIn('deployment.id', watcher.tags())
-
-    def test_environment_and_deployment_tags_from_arguments(self):
-        watcher = self._configure(
-            environment_name='lab', deployment_id='qwen-0007')
-        self.assertEqual(watcher.get_tag('environment.name'), 'lab')
-        self.assertEqual(watcher.get_tag('deployment.id'), 'qwen-0007')
-
-    def test_environment_and_deployment_tags_from_env(self):
+    def _configure_from_env(self, env, **kwargs):
         # configure_test_watcher clears GRAPHSIGNAL_* first, so configure
         # directly to exercise the environment variables.
         os.environ['GRAPHSIGNAL_DISABLE_VERSION_CHECK'] = '1'
-        os.environ['GRAPHSIGNAL_ENVIRONMENT_NAME'] = ' production '
-        os.environ['GRAPHSIGNAL_DEPLOYMENT_ID'] = 'qwen-0008'
+        os.environ.update(env)
+        graphsignal.watcher.configure(listen_port=free_port(), **kwargs)
+        watcher = graphsignal.watcher.watcher()
+        watcher._auto_tick = False
+        return watcher
+
+    def test_default_deployment_id(self):
+        watcher = self._configure(default_deployment_id='vllm-qwen3-8b-3f9a2c1e')
+        self.assertEqual(watcher.get_tag('deployment.id'), 'vllm-qwen3-8b-3f9a2c1e')
+
+    def test_deployment_id_env_wins_over_the_default(self):
+        watcher = self._configure_from_env(
+            {'GRAPHSIGNAL_DEPLOYMENT_ID': 'qwen-0008'},
+            default_deployment_id='vllm-x-1234abcd')
+        self.assertEqual(watcher.get_tag('deployment.id'), 'qwen-0008')
+
+    def test_empty_deployment_id_env_turns_the_default_off(self):
+        watcher = self._configure_from_env(
+            {'GRAPHSIGNAL_DEPLOYMENT_ID': ''},
+            default_deployment_id='vllm-x-1234abcd')
+        self.assertNotIn('deployment.id', watcher.tags())
+
+    def test_deployment_tag_absent_by_default(self):
+        watcher = self._configure()
+        self.assertNotIn('deployment.id', watcher.tags())
+
+    def test_deployment_tag_from_argument(self):
+        watcher = self._configure(deployment_id='qwen-0007')
+        self.assertEqual(watcher.get_tag('deployment.id'), 'qwen-0007')
+
+    def test_deployment_tag_from_env(self):
+        # configure_test_watcher clears GRAPHSIGNAL_* first, so configure
+        # directly to exercise the environment variable.
+        os.environ['GRAPHSIGNAL_DISABLE_VERSION_CHECK'] = '1'
+        os.environ['GRAPHSIGNAL_DEPLOYMENT_ID'] = ' qwen-0008 '
         graphsignal.watcher.configure(listen_port=free_port())
         watcher = graphsignal.watcher.watcher()
         watcher._auto_tick = False
-        self.assertEqual(watcher.get_tag('environment.name'), 'production')
         self.assertEqual(watcher.get_tag('deployment.id'), 'qwen-0008')
 
-    def test_empty_environment_and_deployment_set_no_tag(self):
+    def test_blank_deployment_sets_no_tag(self):
         os.environ['GRAPHSIGNAL_DISABLE_VERSION_CHECK'] = '1'
-        os.environ['GRAPHSIGNAL_ENVIRONMENT_NAME'] = ''
         os.environ['GRAPHSIGNAL_DEPLOYMENT_ID'] = '  '
         graphsignal.watcher.configure(listen_port=free_port())
         watcher = graphsignal.watcher.watcher()
         watcher._auto_tick = False
-        self.assertNotIn('environment.name', watcher.tags())
         self.assertNotIn('deployment.id', watcher.tags())
 
-    def test_environment_and_deployment_tags_in_signals_context(self):
+    def test_deployment_tag_in_signals_context(self):
         port = free_port()
-        self._configure(listen_port=port, environment_name='lab',
-                        deployment_id='qwen-0007')
+        self._configure(listen_port=port, deployment_id='qwen-0007')
         with urllib.request.urlopen(
                 f'http://127.0.0.1:{port}/signals', timeout=5) as resp:
             context = json.loads(resp.read())['context']
-        self.assertEqual(context['environment.name'], 'lab')
         self.assertEqual(context['deployment.id'], 'qwen-0007')
 
     def test_store_accessors(self):

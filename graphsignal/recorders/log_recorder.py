@@ -1,3 +1,4 @@
+import collections
 import json
 import logging
 import os
@@ -10,6 +11,7 @@ from typing import Dict, List, Optional
 import graphsignal
 import graphsignal.watcher
 from graphsignal.recorders.base_recorder import BaseRecorder
+from graphsignal.recorders.llama_log import LlamaLogReader, parse_slog_line, slog_text
 from graphsignal.recorders.shm_files import is_owned_dir, read_regular_file
 from graphsignal.signals.logs import LogStore
 
@@ -100,6 +102,7 @@ _ERROR_CLASS_RULES = (
         'CUBLAS_STATUS_ALLOC_FAILED',
         'HIP out of memory',
         'hipErrorOutOfMemory',
+        'ErrorOutOfDeviceMemory',      # Vulkan
         # vLLM startup: weights and activations leave no room for the KV
         # cache; the fix is a GPU memory fix.
         'No available memory for the cache blocks',
@@ -153,6 +156,14 @@ def classify_error(message: str, exception: str = '') -> str:
     return 'engine'
 
 
+def _is_gpu_error(text: str) -> bool:
+    return classify_error(text) in ('gpu_oom', 'cuda_error')
+
+
+def _is_error_line(line: str) -> bool:
+    return _parse_line(line).level in _ERROR_LEVELS
+
+
 class _ParsedLine:
     __slots__ = ('record_start', 'level', 'text')
 
@@ -192,6 +203,10 @@ def _parse_line(line: str) -> _ParsedLine:
     m = _LEVEL_TOKEN_RE.match(line)
     if m:
         return _ParsedLine(True, m.group(1).lower(), m.group(2))
+
+    slog = parse_slog_line(line)
+    if slog is not None:
+        return _ParsedLine(True, slog[0], slog_text(slog[1]))
 
     if _CLI_ERROR_RE.match(line):
         # Keep the whole line as the message: the "<prog>: error: " prefix is
@@ -277,9 +292,17 @@ class _StreamExtractor:
 
 
 class LogRecorder(BaseRecorder):
-    def __init__(self, root_pid=None, pid=None, args=None):
+    def __init__(self, root_pid=None, pid=None, args=None, engine=None):
         super().__init__(root_pid=root_pid, pid=pid, args=args)
         self._disabled = True
+        # Ollama and llama-server: errors without a level, and one failure
+        # spread over several lines and both streams.
+        self._llama_log: Optional[LlamaLogReader] = None
+        if engine in ('ollama', 'llamacpp'):
+            self._llama_log = LlamaLogReader(engine, _is_gpu_error, _is_error_line)
+        # Descendants that ended, (ts, pid): set by the process monitor's
+        # thread, read by the tick's.
+        self._children_gone = collections.deque(maxlen=100)
         self._offsets: Dict[str, int] = {}
         self._extractors: Dict[str, _StreamExtractor] = {}
         # Error entries extracted since the watcher started, per class. Counted
@@ -306,6 +329,8 @@ class LogRecorder(BaseRecorder):
         if self._disabled:
             return
         self._drain()
+        if self._llama_log is not None:
+            self._record_entries(self._llama_log.expire(time.time_ns()))
         self._emit_error_totals()
 
     def finalize(self):
@@ -321,7 +346,15 @@ class LogRecorder(BaseRecorder):
         self._disabled = True
         self._cleanup_shm_dir()
 
+    def on_child_terminated(self, pid: int) -> None:
+        # Ollama's log may name it later as a model's process that died.
+        if self._llama_log is not None:
+            self._children_gone.append((time.time_ns(), pid))
+
     def _drain(self):
+        while self._children_gone:
+            ts, pid = self._children_gone.popleft()
+            self._llama_log.process_gone(ts, pid)
         shm_dir = self._shm_dir()
         if not is_owned_dir(shm_dir):
             return
@@ -385,8 +418,14 @@ class LogRecorder(BaseRecorder):
                 if line is None:
                     continue
                 stream = record.get('stream', '')
-                extractor = self._extractors.setdefault(stream, _StreamExtractor())
-                for entry in extractor.feed(record.get('ts'), line):
+                if self._llama_log is not None:
+                    entries = self._llama_log.feed(
+                        record.get('ts') or time.time_ns(),
+                        _ANSI_RE.sub('', line.rstrip('\r\n')), stream)
+                else:
+                    extractor = self._extractors.setdefault(stream, _StreamExtractor())
+                    entries = extractor.feed(record.get('ts'), line)
+                for entry in entries:
                     self._count_error(entry)
                     if emitted < MAX_ENTRIES_PER_DRAIN:
                         self._record_entry(entry, stream)
@@ -401,7 +440,14 @@ class LogRecorder(BaseRecorder):
             logger.debug('LogRecorder rate cap: dropped %s error entries this pass',
                          dropped)
 
+    def _record_entries(self, entries: List[dict]) -> None:
+        for entry in entries:
+            self._count_error(entry)
+            self._record_entry(entry, '')
+
     def _flush_extractors(self):
+        if self._llama_log is not None:
+            self._record_entries(self._llama_log.flush())
         for stream, extractor in self._extractors.items():
             for entry in extractor.flush():
                 self._count_error(entry)
@@ -427,6 +473,8 @@ class LogRecorder(BaseRecorder):
                 watcher.set_counter(name=ERRORS_METRIC, total=total,
                                     measurement_ts=now_ns,
                                     tags={'class': error_class})
+            if self._llama_log is not None:
+                self._llama_log.requests.emit(watcher, now_ns)
         except Exception:
             logger.error('Failed to record error counters', exc_info=True)
 
@@ -442,7 +490,7 @@ class LogRecorder(BaseRecorder):
                 tags={
                     'process.pid': str(self.pid),
                     'scope.name': 'workload',
-                    'stream': stream,
+                    'stream': entry.get('stream') or stream,
                 })
         except Exception:
             logger.error('Failed to record log entry', exc_info=True)

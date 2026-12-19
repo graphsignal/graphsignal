@@ -19,6 +19,7 @@ Line = List[Span]
 MIN_TABLE_ROWS = 3
 MIN_TABLE_ROWS_FULL = 10   # below this, sections collapse to make room
 LABEL_COL_MAX = 40
+MAX_MODEL_ROWS = 6
 
 TAB_TITLES = {'kernels': 'KERNELS', 'graphs': 'GRAPHS', 'memcpy': 'MEMCPY', 'sync': 'SYNC',
               'threads': 'THREADS'}
@@ -250,8 +251,7 @@ def _devices(state, ui, width, full=True):
     return lines
 
 
-def _engine(state, ui, width):
-    engine = state.engine()
+def _engine(state, engine, width):
     if engine is None:
         return []
     lines = []
@@ -284,10 +284,36 @@ def _engine(state, ui, width):
     def q(view):
         return f'p50 {fmt.fmt_seconds(view.p50)}  p95 {fmt.fmt_seconds(view.p95)}'
 
-    latency = [('   ttft  ', 'label'), (q(engine.ttft), 'value'),
-               ('       tpot  ', 'label'), (q(engine.tpot), 'value'),
-               ('       e2e  ', 'label'), (q(engine.e2e), 'value')]
-    lines.append(_clip(latency, width))
+    latency = []
+    for key in engine.latencies:
+        latency.append((('       ' if latency else '   ') + key + '  ', 'label'))
+        latency.append((q(getattr(engine, key)), 'value'))
+    if latency:
+        lines.append(_clip(latency, width))
+    return lines
+
+
+def _model_lines(models, width):
+    """One row per loaded model: '   llama3.2:3b  on gpu 39%   gen 41 tok/s …'."""
+    if not models:
+        return []
+    shown = models if len(models) <= MAX_MODEL_ROWS else models[:MAX_MODEL_ROWS - 1]
+    name_width = min(LABEL_COL_MAX, max(len(m.name) for m in shown))
+    lines = []
+    for model in shown:
+        share = model.gpu_fraction
+        # Rounded down: a model with one layer on the CPU is not 100% on the GPU.
+        on_gpu = '-' if share is None else f'{int(share * 100 + 1e-6)}%'
+        rate = '-' if model.gen_tokens_per_s is None else fmt.fmt_rate(model.gen_tokens_per_s)
+        stats = f'   gen {rate:>6} tok/s   running {model.running or 0:.0f}   {fmt.fmt_bytes(model.size)}'
+        if model.context:
+            stats += f'   ctx {model.context:.0f}'
+        lines.append(_clip([
+            ('   ' + fmt.pad(model.name, name_width), 'value'), ('   on gpu ', 'label'),
+            (f'{on_gpu:>4}', 'warn' if share is not None and share < 1 else 'value'),
+            (stats, 'value')], width))
+    if len(shown) < len(models):
+        lines.append([('   ', 'value'), (f'… {len(models) - len(shown)} more models', 'dim')])
     return lines
 
 
@@ -536,7 +562,9 @@ def render_frame(state, ui, width, height):
 
     header = _header(state, ui, width)
     devices = _devices(state, ui, width)
-    engine = _engine(state, ui, width)
+    engine_view = state.engine()
+    models = _model_lines(engine_view.models, width) if engine_view else []
+    engine = _engine(state, engine_view, width) + models
     gpu_time = _gpu_time(state, ui, width)
     errors = _errors_line(state, width)
     keys = [] if ui.once else _keys_line(ui, width)
@@ -558,7 +586,7 @@ def render_frame(state, ui, width, height):
         top = assemble(devices, engine)
         rows_available = height - len(top) - len(bottom)
     if rows_available < MIN_TABLE_ROWS_FULL and engine:
-        engine = engine[:1]
+        engine = engine[:1] + models
         top = assemble(devices, engine)
         rows_available = height - len(top) - len(bottom)
     rows_available = max(MIN_TABLE_ROWS, rows_available)

@@ -89,6 +89,23 @@ class FrameGeometryTest(unittest.TestCase):
         text = frame_text(render_frame(make_state(), UiState(once=True), 120, 30))
         self.assertNotIn('q quit', text)
 
+    def test_ollama_models(self):
+        state = make_state(engine='ollama')
+        lines = render_frame(state, UiState(), 130, 45)
+        text = frame_text(lines)
+        self.assertIn('ENGINE  ollama   running 3   waiting 0', text)
+        self.assertNotIn('ttft', text)
+        self.assertRegex(text, r'qwen3:32b +on gpu +39% +gen +41\.?\d* tok/s +running 2 +40\.0 GB +ctx 8192')
+        self.assertRegex(text, r'llama3\.2:1b +on gpu 100% +gen +76')
+        self.assertNotIn('unloaded:7b', text)
+        styles = {span[1] for line in lines if 'qwen3' in line_text(line)
+                  for span in line if span[0].strip() == '39%'}
+        self.assertEqual(styles, {'warn'})
+        # The models stay when the sparklines make room for the table.
+        short = frame_text(render_frame(state, UiState(), 100, 26))
+        self.assertNotIn('gen tok/s', short)
+        self.assertIn('qwen3:32b', short)
+
     def test_engine_section_omitted_without_engine_metrics(self):
         _, texts = render(make_state(engine=None))
         self.assertFalse(any('ENGINE' in t for t in texts))

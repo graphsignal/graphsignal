@@ -102,6 +102,18 @@ class PidMonitorTest(unittest.TestCase):
                 child.wait()
             monitor.shutdown()
 
+    def test_exited_child_not_reaped_yet_is_not_reported(self):
+        child = subprocess.Popen(['true'])
+        self.addCleanup(child.wait)
+        # Exited, and a zombie until wait() is called.
+        os.waitid(os.P_PID, child.pid, os.WEXITED | os.WNOWAIT)
+        listener = _RecordingListener()
+        monitor = PidMonitor(target_pid=os.getpid(), poll_interval=0.05)
+        monitor.add_listener(listener)
+        monitor._tick()
+        self.assertEqual(listener.created, 1)
+        self.assertNotIn(child.pid, listener.children_created)
+
     def test_listener_exception_in_on_target_known_does_not_break_setup(self):
         class _Boom:
             def on_target_known(self, pid):

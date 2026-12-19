@@ -1,4 +1,5 @@
 import unittest
+from unittest.mock import patch
 
 from graphsignal.signals.resources import ResourceStore
 
@@ -99,3 +100,15 @@ class ResourceStoreTest(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class ResourceCapTest(unittest.TestCase):
+    def test_oldest_process_goes_first(self):
+        store = ResourceStore()
+        store.update_resource('host', tags={'host.name': 'h'}, last_seen_ts=1)
+        with patch('graphsignal.signals.resources.MAX_RESOURCES', 4):
+            for pid in range(10):
+                store.update_resource('process', tags={'process.pid': pid}, last_seen_ts=100 + pid)
+        exported = store.export()
+        self.assertEqual([r['kind'] for r in exported], ['host'] + ['process'] * 3)
+        self.assertEqual([r['tags']['process.pid'] for r in exported[1:]], ['7', '8', '9'])

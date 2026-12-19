@@ -255,7 +255,11 @@ class Collector:
             self._uploader.upload_log_batch(batch)
 
     def _collect_resources(self, resource_store, global_tags):
-        for resource in resource_store.export():
+        resources = resource_store.export()
+        keys = {(r['kind'], frozenset(r['tags'].items())) for r in resources}
+        self._resource_state = {
+            key: ts for key, ts in self._resource_state.items() if key in keys}
+        for resource in resources:
             key = (resource['kind'], frozenset(resource['tags'].items()))
             if self._resource_state.get(key) == resource['last_seen_ts']:
                 continue

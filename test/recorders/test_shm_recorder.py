@@ -4,6 +4,7 @@ import shutil
 import subprocess
 import tempfile
 import threading
+import time
 import unittest
 from unittest.mock import patch
 
@@ -12,6 +13,41 @@ from graphsignal.recorders import shm_files
 from graphsignal.recorders import shm_recorder as shm_recorder_mod
 from graphsignal.recorders.shm_recorder import ShmRecorder
 from test.test_utils import configure_test_watcher, find_metric
+
+
+class ShmObservesTest(unittest.TestCase):
+    def setUp(self):
+        self.base_dir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.base_dir, ignore_errors=True)
+        patcher = patch.object(shm_recorder_mod, '_SHM_BASE', self.base_dir)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.pid = os.getpid()
+        self.shm_dir = os.path.join(self.base_dir, f'graphsignal_{self.pid}')
+
+    def test_no_directory(self):
+        self.assertFalse(ShmRecorder.observes(self.pid))
+
+    def test_directory_without_metrics_yet(self):
+        os.makedirs(self.shm_dir)
+        self.assertFalse(ShmRecorder.observes(self.pid))
+        with open(os.path.join(self.shm_dir, 'cupti.json.tmp'), 'w') as f:
+            f.write('{}')
+        self.assertFalse(ShmRecorder.observes(self.pid))
+
+    def test_directory_with_metrics(self):
+        os.makedirs(self.shm_dir)
+        with open(os.path.join(self.shm_dir, 'cupti.json'), 'w') as f:
+            f.write('{}')
+        self.assertTrue(ShmRecorder.observes(self.pid))
+
+    def test_symlinked_file_is_not_enough(self):
+        os.makedirs(self.shm_dir)
+        target = os.path.join(self.base_dir, 'elsewhere.json')
+        with open(target, 'w') as f:
+            f.write('{}')
+        os.symlink(target, os.path.join(self.shm_dir, 'cupti.json'))
+        self.assertFalse(ShmRecorder.observes(self.pid))
 
 
 class ShmRecorderImportTest(unittest.TestCase):
@@ -358,6 +394,7 @@ class SweepStaleDirsTest(unittest.TestCase):
         junk_dir = os.path.join(self.base_dir, 'graphsignal_notapid')
         for d in (dead_dir, alive_dir, log_dir, junk_dir):
             os.makedirs(d)
+            self._age(d)
 
         recorder = ShmRecorder(root_pid=alive_pid, pid=alive_pid,
                                shm_base_dir=self.base_dir)
@@ -368,11 +405,54 @@ class SweepStaleDirsTest(unittest.TestCase):
         self.assertTrue(os.path.isdir(log_dir))
         self.assertTrue(os.path.isdir(junk_dir))
 
+    @staticmethod
+    def _age(path, seconds=shm_recorder_mod.STALE_AFTER_SEC + 5):
+        then = time.time() - seconds
+        os.utime(path, (then, then))
+
+    def _dead_dir(self):
+        proc = subprocess.Popen(['true'])
+        proc.wait()
+        path = os.path.join(self.base_dir, f'graphsignal_{proc.pid}')
+        os.makedirs(path)
+        return path
+
+    def test_recently_written_dir_of_unknown_pid_kept(self):
+        # A process of another container sharing /dev/shm: its pid does not
+        # exist here, but it writes every second.
+        fresh_dir = self._dead_dir()
+        ShmRecorder(root_pid=os.getpid(), pid=os.getpid(),
+                    shm_base_dir=self.base_dir).setup()
+        self.assertTrue(os.path.isdir(fresh_dir))
+
+    def test_sweep_repeats_for_root_recorder(self):
+        watcher = configure_test_watcher()
+        self.addCleanup(graphsignal.watcher.shutdown)
+        self.assertIsNotNone(watcher)
+        pid = os.getpid()
+        root = ShmRecorder(root_pid=pid, pid=pid, shm_base_dir=self.base_dir)
+        child = ShmRecorder(root_pid=pid + 1, pid=pid, shm_base_dir=self.base_dir)
+        with patch.object(shm_recorder_mod.time, 'monotonic', return_value=1000.0) as clock:
+            root.setup()
+            child.setup()
+            dead_dir = self._dead_dir()
+            self._age(dead_dir)
+
+            root.on_tick()
+            self.assertTrue(os.path.isdir(dead_dir))
+
+            clock.return_value += shm_recorder_mod.SWEEP_INTERVAL_SEC
+            child.on_tick()
+            self.assertTrue(os.path.isdir(dead_dir))
+            root.on_tick()
+            self.assertFalse(os.path.isdir(dead_dir))
+
     def test_setup_sweeps_only_for_root_recorder(self):
         proc = subprocess.Popen(['true'])
         proc.wait()
         dead_dir = os.path.join(self.base_dir, f'graphsignal_{proc.pid}')
         os.makedirs(dead_dir)
+        self._age(dead_dir)
 
         # Child recorder (pid != root_pid): no sweep at setup.
         child = ShmRecorder(root_pid=os.getpid() + 1, pid=os.getpid(),

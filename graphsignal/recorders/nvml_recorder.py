@@ -250,10 +250,10 @@ class NVMLRecorder(BaseRecorder):
                     int(self._setup_us or 0),
                     now_us - NVMLRecorder.MIN_SAMPLE_READ_INTERVAL_US)
 
-                sample_value_type, gpu_samples = nvmlDeviceGetSamples(
-                    handle, NVML_GPU_UTILIZATION_SAMPLES, last_read_us)
-                gpu_utilization = _avg_sample_value(sample_value_type, gpu_samples)
-                if gpu_utilization > 0:
+                # Zero is a measurement: skipping it would leave the last busy
+                # value standing after the GPU went idle.
+                gpu_utilization = _gpu_utilization(handle, last_read_us)
+                if gpu_utilization is not None:
                     gauge('gpu_utilization_percent', gpu_utilization)
 
                 sample_value_type, mem_samples = nvmlDeviceGetSamples(
@@ -443,6 +443,27 @@ def _arch_name(arch) -> str:
         NVML_DEVICE_ARCH_BLACKWELL: 'Blackwell',
     }
     return names.get(arch, f'Unknown({arch})')
+
+
+def _gpu_utilization(handle, last_read_us) -> Optional[float]:
+    """GPU utilization since `last_read_us` in percent; None if not reported.
+
+    Falls back to the driver's current rate, the number nvidia-smi shows, when
+    there is no sample in the window. On GB10 (driver 580) there never is one:
+    the samples exist, but their timestamps are not on the system clock.
+    """
+    try:
+        sample_value_type, samples = nvmlDeviceGetSamples(
+            handle, NVML_GPU_UTILIZATION_SAMPLES, last_read_us)
+        if samples:
+            return _avg_sample_value(sample_value_type, samples)
+    except Exception as err:
+        _log_nvml_error(err)
+    try:
+        return float(nvmlDeviceGetUtilizationRates(handle).gpu)
+    except Exception as err:
+        _log_nvml_error(err)
+    return None
 
 
 def _avg_sample_value(sample_value_type, samples):

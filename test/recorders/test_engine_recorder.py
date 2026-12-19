@@ -810,6 +810,18 @@ class EngineRecorderInfoTest(unittest.TestCase):
         self.assertEqual(config['startup_config']['max_seq_len'], 32768)
         self.assertEqual(config['startup_config']['tensor_parallel_size'], 1)
 
+    def test_ollama_settings_line(self):
+        # The marker holds quotes, which the console segment escapes.
+        port, _requested = self._server({'/api/version': (200, b'{"version": "0.40.22"}')})
+        self._console(123, [
+            'time=2026-12-16T14:01:41.121Z level=INFO source=routes.go:2474 '
+            'msg="server config" env="map[HTTPS_PROXY:http://u:secret@p OLLAMA_NUM_PARALLEL:4]"'])
+        recorder = self._recorder(port, engine='ollama')
+        recorder._record_engine_resource()
+        payload = self._engine_resources()[0]['attributes']['engine.config']
+        self.assertEqual(json.loads(payload), {
+            'version': '0.40.22', 'startup_config': {'OLLAMA_NUM_PARALLEL': 4}})
+
     def test_waits_for_the_startup_line(self):
         port, _requested = self._server({'/version': (200, b'{"version": "0.19.0"}')})
         write = self._console(123, ['INFO starting'])

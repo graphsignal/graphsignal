@@ -138,6 +138,27 @@ def build_payload(t, engine='vllm', profiles=True, graph_mode='node', devices=1,
         metrics.append(_metric('sglang:gen_throughput', 'gauge', {'value': 950.0}, tags, ts))
         metrics.append(_metric('sglang:token_usage', 'gauge', {'value': 0.5}, tags, ts))
 
+    elif engine == 'ollama':
+        # Two models, the larger one partly on the CPU; steps at 76/s and 41/s.
+        for name, pid, size, vram, running, steps in (
+                ('llama3.2:1b', '501', 6.4e9, 6.4e9, 1, 76),
+                ('qwen3:32b', '502', 40e9, 15.6e9, 2, 41)):
+            tags = {'model_name': name, 'process.pid': pid}
+            model = {'model_name': name}
+            metrics.append(_metric('llamacpp:requests_processing', 'gauge', {'value': running}, tags, ts))
+            metrics.append(_metric('llamacpp:requests_deferred', 'gauge', {'value': 0}, tags, ts))
+            metrics.append(_metric('llamacpp:prompt_tokens', 'counter', {'total': int(100 * t)}, tags, ts))
+            metrics.append(_metric('llamacpp:prompt_tokens_cached', 'counter', {'total': int(25 * t)}, tags, ts))
+            metrics.append(_metric('llamacpp:tokens_predicted', 'counter', {'total': 0}, tags, ts))
+            metrics.append(_metric('ollama:slot_steps', 'counter', {'total': steps * t}, tags, ts))
+            metrics.append(_metric('ollama:model_size_bytes', 'gauge', {'value': size}, model, ts))
+            metrics.append(_metric('ollama:model_vram_bytes', 'gauge', {'value': vram}, model, ts))
+            metrics.append(_metric('ollama:model_context_length', 'gauge', {'value': 8192}, model, ts))
+        metrics.append(_metric('ollama:model_size_bytes', 'gauge', {'value': 0},
+                               {'model_name': 'unloaded:7b'}, ts))
+        metrics.append(_histogram('ollama:request_duration_seconds', [1.0, 2.2, 10.0],
+                                  [1, 8, 1], t, ts, {'path': '/api/chat'}))
+
     metrics.extend(extra_metrics or [])
 
     resources = [

@@ -128,6 +128,9 @@ class PidMonitor:
         gone_pids = self._child_pids - current_pids
 
         for pid in new_pids:
+            # Already exited, only not reaped yet: nothing left to observe.
+            if _is_zombie(current[pid]):
+                continue
             args = _read_args(current[pid])
             self._child_pids.add(pid)
             self._emit('on_child_created', pid, args)
@@ -156,6 +159,13 @@ class PidMonitor:
                 method(*args)
             except Exception as exc:
                 logger.error('Error in pid monitor listener %s: %s', method_name, exc, exc_info=True)
+
+
+def _is_zombie(proc) -> bool:
+    try:
+        return proc.status() == psutil.STATUS_ZOMBIE
+    except psutil.Error:
+        return False
 
 
 def _read_args(proc) -> str:

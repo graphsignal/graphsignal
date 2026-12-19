@@ -180,6 +180,17 @@ class PrometheusScraperTest(unittest.TestCase):
         self.assertEqual(delays, [4.0, 8.0, 16.0, 32.0] + [MAX_DETECT_DELAY_SEC] * 3)
         self.assertFalse(scraper.verified)
 
+    def test_backoff_stops_at_the_given_maximum(self):
+        clock = FakeClock()
+        scraper = PrometheusScraper(_ENDPOINT, max_delay=5.0, clock=clock)
+        scraper.start()
+        clock.now += INITIAL_DETECT_DELAY_SEC
+        with patch.object(scraper, '_fetch', side_effect=OSError('503')) as fetch_m:
+            for _ in range(5):
+                scraper.scrape()
+                clock.now += 5.0
+            self.assertEqual(fetch_m.call_count, 5)
+
     def test_failure_after_verification_drops_back_to_unverified(self):
         scraper, clock = _scraper()
         clock.now += INITIAL_DETECT_DELAY_SEC
