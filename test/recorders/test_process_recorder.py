@@ -60,9 +60,9 @@ class ProcessRecorderTest(unittest.TestCase):
         self.assertGreater(allowed.datapoint['value'], 0)
 
 
-class ProcessRecorderCgroupTest(unittest.TestCase):
-    """cpu.stat / cpu.max of the process's cgroup, from fake /proc and
-    /sys/fs/cgroup trees."""
+class ProcessRecorderFakeRootTest(unittest.TestCase):
+    """What is read from /proc/<pid> and /sys/fs/cgroup directly, from fake
+    trees: disk bytes, and cpu.stat / cpu.max of the process's cgroup."""
 
     def setUp(self):
         self.watcher = configure_test_watcher()
@@ -98,6 +98,24 @@ class ProcessRecorderCgroupTest(unittest.TestCase):
     def _metric(self, name, tags=None):
         return find_metric(self.watcher.metric_store().export(), name,
                            tags or self.tags)
+
+    def test_disk_bytes(self):
+        self._write(self.proc_root, str(self.pid), 'io', text=(
+            'rchar: 900\nwchar: 800\nsyscr: 7\nsyscw: 6\n'
+            'read_bytes: 67108864\nwrite_bytes: 0\n'
+            'cancelled_write_bytes: 4096\n'))
+        self._recorder().on_tick()
+        read = self._metric('process_disk_bytes', dict(self.tags, op='read'))
+        self.assertEqual(read.type, 'counter')
+        self.assertEqual(read.datapoint['total'], 67108864)
+        write = self._metric('process_disk_bytes', dict(self.tags, op='write'))
+        self.assertEqual(write.datapoint['total'], 0)
+
+    def test_disk_bytes_unreadable_emits_nothing(self):
+        self._recorder().on_tick()
+        self.assertIsNone(self._metric('process_disk_bytes'))
+        # The rest of the recorder still ran.
+        self.assertIsNotNone(self._metric('process_memory_usage_bytes'))
 
     def test_cgroup_v2_throttling_and_quota(self):
         self._set_proc_cgroup('0::/kubepods/pod1/ctr1\n')

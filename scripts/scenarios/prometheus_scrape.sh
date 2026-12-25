@@ -31,6 +31,8 @@
 # allowed here: nanosecond units (the names match /signals and the probes) and
 # colons in engine metric names (vLLM's `vllm:` families pass through as is).
 set -u
+# A test run must not ask api.graphsignal.com for the latest release.
+export GRAPHSIGNAL_DISABLE_VERSION_CHECK=1
 SIGNALS_PORT=${SIGNALS_PORT:-18259}
 PROM_PORT=${PROM_PORT:-19090}
 PROM_VERSION=${PROM_VERSION:-3.5.0}

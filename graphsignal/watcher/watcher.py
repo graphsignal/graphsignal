@@ -223,6 +223,7 @@ class Watcher:
             ('graphsignal.recorders.nvml_recorder', 'NVMLRecorder', {}),
             ('graphsignal.recorders.amdsmi_recorder', 'AmdSmiRecorder', {}),
             ('graphsignal.recorders.nic_recorder', 'NicRecorder', {}),
+            ('graphsignal.recorders.disk_recorder', 'DiskRecorder', {}),
         ]
         if self._metrics_port is not None or self._health_port is not None:
             specs.append((

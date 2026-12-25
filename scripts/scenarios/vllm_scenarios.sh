@@ -53,6 +53,8 @@
 # script's own command line never matches the process patterns it kills.
 
 set -u
+# A test run must not ask api.graphsignal.com for the latest release.
+export GRAPHSIGNAL_DISABLE_VERSION_CHECK=1
 
 MODEL=${MODEL:-Qwen/Qwen2.5-0.5B-Instruct}
 TP=${TP:-1}

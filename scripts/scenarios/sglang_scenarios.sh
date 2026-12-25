@@ -31,6 +31,8 @@
 # The launch commands are chosen in here by scenario name so that this
 # script's own command line never matches the process patterns it kills.
 set -u
+# A test run must not ask api.graphsignal.com for the latest release.
+export GRAPHSIGNAL_DISABLE_VERSION_CHECK=1
 MODEL=${MODEL:-Qwen/Qwen2.5-0.5B-Instruct}
 PORT=${PORT:-30000}
 HOST=${HOST:-127.0.0.1}

@@ -15,6 +15,8 @@ _PROC_ROOT = '/proc'
 _CGROUP_ROOT = '/sys/fs/cgroup'
 # cgroup v1 mounts the cpu controller under one of these names.
 _CGROUP_V1_CPU_MOUNTS = ('cpu,cpuacct', 'cpu')
+# /proc/<pid>/io field -> op tag of process_disk_bytes.
+_DISK_BYTES_OPS = {'read_bytes': 'read', 'write_bytes': 'write'}
 
 
 class ProcessRecorder(BaseRecorder):
@@ -94,6 +96,8 @@ class ProcessRecorder(BaseRecorder):
         except (psutil.Error, AttributeError, OSError):
             pass
 
+        self._record_disk_bytes(watcher, now_ns)
+
         # Every process of the workload normally shares one cgroup, so the
         # root recorder reports it once for the tree.
         if self.pid == self.root_pid:
@@ -137,6 +141,39 @@ class ProcessRecorder(BaseRecorder):
             tags=resource_tags,
             attributes=process_attrs,
             first_seen_ts=self._process_start_ts)
+
+    # --- disk I/O --------------------------------------------------------
+
+    def _record_disk_bytes(self, watcher, now_ns):
+        """Emit the bytes the process moved to and from local disks.
+
+        read_bytes and write_bytes of /proc/<pid>/io, totals since the process
+        started: reads the page cache answered are not in them, page-fault
+        reads of mapped files are, and a buffered write counts when it is made,
+        not when it reaches the disk. A FUSE filesystem leaves them at zero.
+        The kernel adds a child's bytes to its parent once the parent has
+        waited for it.
+        """
+        try:
+            with open(os.path.join(self._proc_root, str(self.pid), 'io')) as f:
+                lines = f.read().splitlines()
+        except OSError:
+            # Another user's process, or one that has just ended.
+            return
+        for line in lines:
+            key, _, value = line.partition(':')
+            op = _DISK_BYTES_OPS.get(key)
+            if op is None:
+                continue
+            try:
+                total = int(value)
+            except ValueError:
+                continue
+            watcher.set_counter(
+                name='process_disk_bytes',
+                total=total,
+                measurement_ts=now_ns,
+                tags={'process.pid': str(self.pid), 'op': op})
 
     # --- cgroup CPU limit and throttling ---------------------------------
 

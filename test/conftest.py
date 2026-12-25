@@ -13,6 +13,8 @@ _CUDA_SUBPROCESS_VAR = "PYTEST_CUDA_SUBPROCESS"
 
 
 def pytest_configure(config):
+    # No test may phone home; the version check's own tests turn it back on.
+    os.environ["GRAPHSIGNAL_DISABLE_VERSION_CHECK"] = "1"
     config.addinivalue_line(
         "markers",
         "cuda: test uses real CUDA; run in a fresh subprocess so CUDA and injected libraries start clean",

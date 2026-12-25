@@ -30,6 +30,8 @@ def _run_env(**extra):
         if key.startswith('GRAPHSIGNAL_'):
             del env[key]
     env.pop('CUDA_INJECTION64_PATH', None)
+    # No test may phone home.
+    env['GRAPHSIGNAL_DISABLE_VERSION_CHECK'] = '1'
     env.update(extra)
     return env
 

@@ -41,6 +41,8 @@
 #   GS_FLAGS       extra graphsignal-run flags for prof
 
 set -u
+# A test run must not ask api.graphsignal.com for the latest release.
+export GRAPHSIGNAL_DISABLE_VERSION_CHECK=1
 
 MODEL=${MODEL:-llama3.2:3b}
 MODEL2=${MODEL2:-llama3.2:1b}

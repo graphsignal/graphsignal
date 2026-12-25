@@ -30,7 +30,8 @@ class RecorderWiringTest(unittest.TestCase):
         self.watcher.on_target_created(['python', 'app.py'])
         names = self._recorder_names()
         self.assertTrue({'HostRecorder', 'NVMLRecorder', 'AmdSmiRecorder',
-                         'NicRecorder', 'ProcessRecorder', 'ShmRecorder'} <= names, names)
+                         'NicRecorder', 'DiskRecorder', 'ProcessRecorder',
+                         'ShmRecorder'} <= names, names)
 
     def test_engine_recorder_wired_by_health_port_alone(self):
         self.watcher._metrics_port = None
